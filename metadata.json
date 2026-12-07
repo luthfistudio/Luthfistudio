@@ -1,0 +1,6 @@
+{
+  "name": "luthfigame",
+  "description": "Platform game 3D multiplayer online dengan 8 Ball Pool, Catur, Ludo, dan Monopoly, Open Mic Voice Chat, login sosial, serta panel kontrol Owner.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

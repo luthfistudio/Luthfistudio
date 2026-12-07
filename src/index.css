@@ -1,0 +1,153 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* iOS System Color Tokens (dipetakan ke seluruh 4 preset tema Owner) */
+:root,
+[data-theme="obsidian"] {
+  --bg-canvas: #000000;
+  --bg-surface: #1c1c1e;
+  --bg-elevated: #2c2c2e;
+  --bg-glass: rgba(28, 28, 30, 0.82);
+  --border-hairline: rgba(255, 255, 255, 0.12);
+  --text-primary: #ffffff;
+  --text-secondary: #8e8e93;
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+  --ios-green: #30d158;
+  --ios-amber: #ff9f0a;
+  --ios-red: #ff453a;
+}
+
+[data-theme="emerald"] {
+  --bg-canvas: #040d0a;
+  --bg-surface: #0f201a;
+  --bg-elevated: #173027;
+  --border-hairline: rgba(255, 255, 255, 0.12);
+  --text-primary: #f2fff7;
+  --text-secondary: #8fb3a2;
+  --accent: #30d158;
+  --accent-hover: #53db75;
+  --accent-fg: #04120a;
+  --accent-soft: rgba(48, 209, 88, 0.18);
+  --ios-green: #30d158;
+  --ios-amber: #ffd60a;
+  --ios-red: #ff453a;
+}
+
+[data-theme="crimson"] {
+  --bg-canvas: #0b0608;
+  --bg-surface: #1d1318;
+  --bg-elevated: #2b1c23;
+  --border-hairline: rgba(255, 255, 255, 0.12);
+  --text-primary: #fff5f8;
+  --text-secondary: #ad95a0;
+  --accent: #ff453a;
+  --accent-hover: #ff6961;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(255, 69, 58, 0.18);
+  --ios-green: #30d158;
+  --ios-amber: #ff9f0a;
+  --ios-red: #ff453a;
+}
+
+[data-theme="ivory"] {
+  --bg-canvas: #f2f2f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: #e5e5ea;
+  --bg-glass: rgba(249, 249, 251, 0.85);
+  --border-hairline: rgba(60, 60, 67, 0.14);
+  --text-primary: #000000;
+  --text-secondary: #6c6c70;
+  --accent: #007aff;
+  --accent-hover: #0066d6;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --ios-green: #34c759;
+  --ios-amber: #ff9500;
+  --ios-red: #ff3b30;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Plus Jakarta Sans', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+.font-display {
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Bricolage Grotesque', system-ui, sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.font-mono-num {
+  font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.ios-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+}
+
+.ios-tap {
+  transition: transform 0.18s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.18s ease;
+}
+
+.ios-tap:active {
+  transform: scale(0.96);
+}
+
+.ios-squircle {
+  border-radius: 22px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 10px 24px -8px rgba(0, 0, 0, 0.55);
+}
+
+.text-balance-wrap {
+  text-wrap: balance;
+}
+
+@keyframes emotePopFloat {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.82);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(0) scale(1.04);
+  }
+  28% {
+    transform: translateY(0) scale(1);
+  }
+  82% {
+    opacity: 1;
+    transform: translateY(-6px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.95);
+  }
+}
+
+.emote-pop-float {
+  animation: emotePopFloat 3.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
