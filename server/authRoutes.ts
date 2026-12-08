@@ -17,6 +17,7 @@ import {
   timingSafeStringMatch,
   toPublicUser,
   updateSiteSetting,
+  updateUserAvatar,
   verifyPassword,
 } from './db.ts';
 
@@ -175,9 +176,67 @@ function normalizePhone(raw: string): string {
 export function createAuthRouter(options: {
   onThemeUpdated: (settings: Record<string, string>) => void;
   getLiveLobbyStats: () => { activeRooms: number; onlinePlayers: number };
+  onProfileUpdated?: (user: PublicUser) => void;
+  onOwnerDataChanged?: (reason: string) => void;
 }) {
   const router = express.Router();
   router.use(attachAuth);
+
+  /** Memverifikasi kredensial Owner dari Server Secrets (OWNER_PASSCODE + OWNER_USERNAME atau OWNER_EMAIL) dan menyinkronkan akun Owner di database. */
+  function authenticateEnvOwner(cleanIdentifier: string, rawPw: string): DbUser | null {
+    const envPasscode = process.env.OWNER_PASSCODE?.trim();
+    if (!envPasscode || !timingSafeStringMatch(rawPw, envPasscode)) {
+      return null;
+    }
+    const envOwnerUser = process.env.OWNER_USERNAME?.trim().toLowerCase();
+    const envOwnerEmail = process.env.OWNER_EMAIL?.trim().toLowerCase();
+    if (envOwnerUser || envOwnerEmail) {
+      if (!cleanIdentifier) return null;
+      const matchesUser = Boolean(envOwnerUser && timingSafeStringMatch(cleanIdentifier, envOwnerUser));
+      const matchesEmail = Boolean(envOwnerEmail && timingSafeStringMatch(cleanIdentifier, envOwnerEmail));
+      if (!matchesUser && !matchesEmail) {
+        return null;
+      }
+    }
+
+    let owner = db.prepare("SELECT * FROM users WHERE role = 'owner' LIMIT 1").get() as
+      | DbUser
+      | undefined;
+    const targetUsername = envOwnerUser || owner?.username || 'owner';
+    const targetHandle = envOwnerEmail || owner?.provider_handle || 'owner';
+    const now = new Date().toISOString();
+
+    if (!owner) {
+      const collision = db.prepare('SELECT id FROM users WHERE username = ?').get(targetUsername) as
+        | { id: string }
+        | undefined;
+      const safeUsername = collision ? `owner_${targetUsername}` : targetUsername;
+      const id = crypto.randomUUID();
+      db.prepare(
+        `INSERT INTO users (id, username, display_name, provider, provider_handle, password_hash, role, avatar_color, created_at, last_login_at, login_count)
+         VALUES (?, ?, 'Owner luthfigame', 'owner', ?, NULL, 'owner', '#F59E0B', ?, ?, 1)`
+      ).run(id, safeUsername, targetHandle, now, now);
+      owner = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUser;
+    } else {
+      if (envOwnerUser && owner.username !== envOwnerUser) {
+        const collision = db
+          .prepare('SELECT id FROM users WHERE username = ? AND id != ?')
+          .get(envOwnerUser, owner.id) as { id: string } | undefined;
+        if (!collision) {
+          db.prepare('UPDATE users SET username = ? WHERE id = ?').run(envOwnerUser, owner.id);
+        }
+      }
+      if (envOwnerEmail && owner.provider_handle !== envOwnerEmail) {
+        db.prepare('UPDATE users SET provider_handle = ? WHERE id = ?').run(envOwnerEmail, owner.id);
+      }
+      db.prepare('UPDATE users SET last_login_at = ?, login_count = login_count + 1 WHERE id = ?').run(
+        now,
+        owner.id
+      );
+      owner = db.prepare('SELECT * FROM users WHERE id = ?').get(owner.id) as DbUser;
+    }
+    return owner;
+  }
 
   // Public settings
   router.get('/api/settings', (_req, res) => {
@@ -187,12 +246,17 @@ export function createAuthRouter(options: {
   // Auth status & provider availability
   router.get('/api/auth/me', (req: AuthenticatedRequest, res) => {
     const envPasscodeSet = Boolean(process.env.OWNER_PASSCODE && process.env.OWNER_PASSCODE.trim().length > 0);
+    const envOwnerUsernameSet = Boolean(
+      (process.env.OWNER_USERNAME && process.env.OWNER_USERNAME.trim().length > 0) ||
+      (process.env.OWNER_EMAIL && process.env.OWNER_EMAIL.trim().length > 0)
+    );
     const ownerClaimed = envPasscodeSet || hasOwnerAccount();
     const baseUrl = getAppBaseUrl(req);
     res.json({
       user: req.user || null,
       ownerClaimed,
       ownerEnvConfigured: envPasscodeSet,
+      ownerUsernameRequired: envOwnerUsernameSet,
       providers: {
         instagramOAuth: Boolean(process.env.INSTAGRAM_CLIENT_ID && process.env.INSTAGRAM_CLIENT_SECRET),
         tiktokOAuth: Boolean(process.env.TIKTOK_CLIENT_ID && process.env.TIKTOK_CLIENT_SECRET),
@@ -205,11 +269,11 @@ export function createAuthRouter(options: {
     });
   });
 
-  // Standard or Social-handle Registration (Local / WhatsApp / Instagram / TikTok)
+  // Standard or Social-handle Registration (Local / WhatsApp / Instagram / TikTok / Gmail)
   router.post('/api/auth/register', (req, res) => {
     try {
       const { username, displayName, password, provider, providerHandle } = req.body ?? {};
-      const allowedProviders = ['local', 'whatsapp', 'instagram', 'tiktok'] as const;
+      const allowedProviders = ['local', 'whatsapp', 'instagram', 'tiktok', 'gmail'] as const;
       const chosenProvider = allowedProviders.includes(provider) ? provider : 'local';
 
       const cleanDisplay = typeof displayName === 'string' ? displayName.trim().slice(0, 40) : '';
@@ -234,6 +298,16 @@ export function createAuthRouter(options: {
         }
         cleanHandle = `@${handle}`;
         if (!cleanUsername) cleanUsername = `${chosenProvider === 'instagram' ? 'ig' : 'tt'}_${handle}`;
+      } else if (chosenProvider === 'gmail') {
+        const email = (cleanHandle || cleanUsername).trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          res.status(400).json({ error: 'Alamat email Gmail tidak valid.' });
+          return;
+        }
+        cleanHandle = email;
+        if (!cleanUsername) {
+          cleanUsername = `gm_${email.split('@')[0].replace(/[^a-z0-9_.-]/g, '').slice(0, 22) || 'user'}`;
+        }
       } else {
         if (!/^[a-z0-9_.-]{3,28}$/.test(cleanUsername)) {
           res.status(400).json({ error: 'Username harus 3–28 karakter (huruf kecil, angka, _ . -).' });
@@ -260,10 +334,11 @@ export function createAuthRouter(options: {
       const color = AVATAR_PALETTE[Math.floor(Math.random() * AVATAR_PALETTE.length)];
       const pwHash = hashPassword(rawPassword);
 
+      const dbProvider = chosenProvider === 'gmail' ? 'local' : chosenProvider;
       db.prepare(
         `INSERT INTO users (id, username, display_name, provider, provider_handle, password_hash, role, avatar_color, created_at, last_login_at, login_count)
          VALUES (?, ?, ?, ?, ?, ?, 'player', ?, ?, ?, 1)`
-      ).run(userId, cleanUsername, finalDisplay, chosenProvider, cleanHandle, pwHash, color, now, now);
+      ).run(userId, cleanUsername, finalDisplay, dbProvider, cleanHandle, pwHash, color, now, now);
 
       const created = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUser;
       recordLoginLog({
@@ -279,6 +354,7 @@ export function createAuthRouter(options: {
 
       const token = createSession(created.id);
       setSessionCookie(req, res, token);
+      options.onOwnerDataChanged?.('user_registered');
       res.status(201).json({ token, user: toPublicUser(created) });
     } catch (err) {
       console.error('Register error:', err);
@@ -286,7 +362,7 @@ export function createAuthRouter(options: {
     }
   });
 
-  // Player Login (Local / WhatsApp / Instagram / TikTok)
+  // Player & Owner Login (Local / Gmail / WhatsApp / Instagram / TikTok)
   router.post('/api/auth/login', (req, res) => {
     try {
       const { identifier, password, provider } = req.body ?? {};
@@ -295,6 +371,28 @@ export function createAuthRouter(options: {
       if (!rawId || !rawPw) {
         res.status(400).json({ error: 'Username/akun dan kata sandi wajib diisi.' });
         return;
+      }
+
+      if (!provider || provider === 'local' || provider === 'gmail') {
+        const cleanLocal = rawId.toLowerCase();
+        const envOwner = authenticateEnvOwner(cleanLocal, rawPw);
+        if (envOwner) {
+          recordLoginLog({
+            userId: envOwner.id,
+            username: envOwner.username,
+            displayName: envOwner.display_name,
+            provider: 'owner',
+            providerHandle: envOwner.provider_handle || 'owner',
+            ipAddress: getClientIp(req),
+            userAgent: req.headers['user-agent'] || '',
+            status: 'success',
+          });
+          const token = createSession(envOwner.id);
+          setSessionCookie(req, res, token);
+          options.onOwnerDataChanged?.('owner_login');
+          res.json({ token, user: toPublicUser(envOwner) });
+          return;
+        }
       }
 
       let candidate: DbUser | undefined;
@@ -316,7 +414,7 @@ export function createAuthRouter(options: {
       } else {
         const clean = rawId.toLowerCase();
         candidate = db
-          .prepare("SELECT * FROM users WHERE (username = ? OR lower(provider_handle) = ?) AND role = 'player'")
+          .prepare('SELECT * FROM users WHERE username = ? OR lower(provider_handle) = ?')
           .get(clean, clean) as DbUser | undefined;
       }
 
@@ -356,6 +454,7 @@ export function createAuthRouter(options: {
 
       const token = createSession(updated.id);
       setSessionCookie(req, res, token);
+      options.onOwnerDataChanged?.('user_login');
       res.json({ token, user: toPublicUser(updated) });
     } catch (err) {
       console.error('Login error:', err);
@@ -371,10 +470,14 @@ export function createAuthRouter(options: {
       return;
     }
 
-    const { username, displayName, password } = req.body ?? {};
+    const { username, email, displayName, password } = req.body ?? {};
     const cleanUser =
       typeof username === 'string' && /^[a-z0-9_.-]{3,28}$/.test(username.trim().toLowerCase())
         ? username.trim().toLowerCase()
+        : 'owner';
+    const cleanEmail =
+      typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim().toLowerCase())
+        ? email.trim().toLowerCase()
         : 'owner';
     const cleanDisplay =
       typeof displayName === 'string' && displayName.trim().length > 0
@@ -396,8 +499,8 @@ export function createAuthRouter(options: {
       const pwHash = hashPassword(rawPw);
       db.prepare(
         `INSERT INTO users (id, username, display_name, provider, provider_handle, password_hash, role, avatar_color, created_at, last_login_at, login_count)
-         VALUES (?, ?, ?, 'owner', 'owner', ?, 'owner', '#F59E0B', ?, ?, 1)`
-      ).run(id, cleanUser, cleanDisplay, pwHash, now, now);
+         VALUES (?, ?, ?, 'owner', ?, ?, 'owner', '#F59E0B', ?, ?, 1)`
+      ).run(id, cleanUser, cleanDisplay, cleanEmail, pwHash, now, now);
       return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUser;
     });
 
@@ -412,7 +515,7 @@ export function createAuthRouter(options: {
       username: owner.username,
       displayName: owner.display_name,
       provider: 'owner',
-      providerHandle: 'owner',
+      providerHandle: owner.provider_handle || 'owner',
       ipAddress: getClientIp(req),
       userAgent: req.headers['user-agent'] || '',
       status: 'success',
@@ -420,10 +523,11 @@ export function createAuthRouter(options: {
 
     const token = createSession(owner.id);
     setSessionCookie(req, res, token);
+    options.onOwnerDataChanged?.('owner_bootstrap');
     res.status(201).json({ token, user: toPublicUser(owner) });
   });
 
-  // Owner Login
+  // Owner Login (mendukung username maupun email Gmail Owner)
   router.post('/api/owner/login', (req, res) => {
     const { username, password } = req.body ?? {};
     const rawPw = typeof password === 'string' ? password : '';
@@ -435,50 +539,40 @@ export function createAuthRouter(options: {
     }
 
     const envPasscode = process.env.OWNER_PASSCODE?.trim();
-    if (envPasscode && timingSafeStringMatch(rawPw, envPasscode)) {
-      let owner = db.prepare("SELECT * FROM users WHERE role = 'owner' LIMIT 1").get() as
-        | DbUser
-        | undefined;
-      const now = new Date().toISOString();
-      if (!owner) {
-        const id = crypto.randomUUID();
-        db.prepare(
-          `INSERT INTO users (id, username, display_name, provider, provider_handle, password_hash, role, avatar_color, created_at, last_login_at, login_count)
-           VALUES (?, 'owner', 'Owner luthfigame', 'owner', 'owner', NULL, 'owner', '#F59E0B', ?, ?, 1)`
-        ).run(id, now, now);
-        owner = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUser;
-      } else {
-        db.prepare('UPDATE users SET last_login_at = ?, login_count = login_count + 1 WHERE id = ?').run(
-          now,
-          owner.id
-        );
-        owner = db.prepare('SELECT * FROM users WHERE id = ?').get(owner.id) as DbUser;
+    if (envPasscode) {
+      const envOwner = authenticateEnvOwner(cleanUser, rawPw);
+      if (!envOwner) {
+        res.status(401).json({ error: 'Username/Gmail atau kata sandi Owner tidak valid.' });
+        return;
       }
-
       recordLoginLog({
-        userId: owner.id,
-        username: owner.username,
-        displayName: owner.display_name,
+        userId: envOwner.id,
+        username: envOwner.username,
+        displayName: envOwner.display_name,
         provider: 'owner',
-        providerHandle: 'owner',
+        providerHandle: envOwner.provider_handle || 'owner',
         ipAddress: getClientIp(req),
         userAgent: req.headers['user-agent'] || '',
         status: 'success',
       });
-      const token = createSession(owner.id);
+      const token = createSession(envOwner.id);
       setSessionCookie(req, res, token);
-      res.json({ token, user: toPublicUser(owner) });
+      options.onOwnerDataChanged?.('owner_login');
+      res.json({ token, user: toPublicUser(envOwner) });
       return;
     }
 
-    const ownerRecord = cleanUser
-      ? (db
-          .prepare("SELECT * FROM users WHERE username = ? AND role = 'owner'")
-          .get(cleanUser) as DbUser | undefined)
-      : (db.prepare("SELECT * FROM users WHERE role = 'owner' LIMIT 1").get() as DbUser | undefined);
+    if (!cleanUser) {
+      res.status(400).json({ error: 'Username atau Gmail Owner wajib diisi.' });
+      return;
+    }
+
+    const ownerRecord = db
+      .prepare("SELECT * FROM users WHERE (username = ? OR lower(provider_handle) = ?) AND role = 'owner'")
+      .get(cleanUser, cleanUser) as DbUser | undefined;
 
     if (!ownerRecord || !ownerRecord.password_hash || !verifyPassword(rawPw, ownerRecord.password_hash)) {
-      res.status(401).json({ error: 'Kredensial Owner tidak valid.' });
+      res.status(401).json({ error: 'Username/Gmail atau kata sandi Owner tidak valid.' });
       return;
     }
 
@@ -494,7 +588,7 @@ export function createAuthRouter(options: {
       username: updated.username,
       displayName: updated.display_name,
       provider: 'owner',
-      providerHandle: 'owner',
+      providerHandle: updated.provider_handle || 'owner',
       ipAddress: getClientIp(req),
       userAgent: req.headers['user-agent'] || '',
       status: 'success',
@@ -502,6 +596,7 @@ export function createAuthRouter(options: {
 
     const token = createSession(updated.id);
     setSessionCookie(req, res, token);
+    options.onOwnerDataChanged?.('owner_login');
     res.json({ token, user: toPublicUser(updated) });
   });
 
@@ -611,6 +706,7 @@ export function createAuthRouter(options: {
 
     const token = createSession(user.id);
     setSessionCookie(req, res, token);
+    options.onOwnerDataChanged?.('whatsapp_login');
     res.json({ token, user: toPublicUser(user) });
   });
 
@@ -708,6 +804,7 @@ export function createAuthRouter(options: {
 
       const sessionToken = createSession(user.id);
       setSessionCookie(req, res, sessionToken);
+      options.onOwnerDataChanged?.('instagram_login');
       res.send(`<!doctype html><html><body><script>
         if (window.opener) {
           window.opener.postMessage({ type: 'LUTHFIAUTH_SUCCESS', token: ${JSON.stringify(sessionToken)} }, '*');
@@ -820,6 +917,7 @@ export function createAuthRouter(options: {
 
       const sessionToken = createSession(user.id);
       setSessionCookie(req, res, sessionToken);
+      options.onOwnerDataChanged?.('tiktok_login');
       res.send(`<!doctype html><html><body><script>
         if (window.opener) {
           window.opener.postMessage({ type: 'LUTHFIAUTH_SUCCESS', token: ${JSON.stringify(sessionToken)} }, '*');
@@ -861,6 +959,7 @@ export function createAuthRouter(options: {
       res.status(400).json({ error: result.error });
       return;
     }
+    options.onOwnerDataChanged?.('shop_buy');
     res.json({ user: result.user });
   });
 
@@ -881,12 +980,49 @@ export function createAuthRouter(options: {
   });
 
   // ============================================================================
+  // PROFILE AVATAR UPDATE (UPLOAD FOTO PROFIL / PILIH AVATAR PRESET)
+  // ============================================================================
+  router.put('/api/profile/avatar', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rawAvatar = req.body?.avatarUrl;
+    let cleanAvatar: string | null = null;
+
+    if (rawAvatar !== null && rawAvatar !== undefined && rawAvatar !== '') {
+      if (typeof rawAvatar !== 'string') {
+        res.status(400).json({ error: 'Format avatar tidak valid.' });
+        return;
+      }
+      const trimmed = rawAvatar.trim();
+      const isPreset = /^preset:[a-z0-9_-]{2,24}$/.test(trimmed);
+      const isValidDataUri =
+        trimmed.length <= 350_000 &&
+        /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed);
+
+      if (!isPreset && !isValidDataUri) {
+        res.status(400).json({
+          error: 'Format foto profil tidak didukung atau ukuran terlalu besar (maks ~250KB).',
+        });
+        return;
+      }
+      cleanAvatar = trimmed;
+    }
+
+    const updated = updateUserAvatar(req.user!.id, cleanAvatar);
+    if (!updated) {
+      res.status(404).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+    options.onProfileUpdated?.(updated);
+    options.onOwnerDataChanged?.('avatar_updated');
+    res.json({ user: updated });
+  });
+
+  // ============================================================================
   // OWNER-ONLY ROUTES (Database Orang Login & Pengaturan Tema UI Owner)
   // ============================================================================
   router.get('/api/owner/users', requireAuth, requireOwner, (_req, res) => {
     const users = db
       .prepare(
-        `SELECT id, username, display_name, provider, provider_handle, role, avatar_color, points, created_at, last_login_at, login_count
+        `SELECT id, username, display_name, provider, provider_handle, role, avatar_color, avatar_url, points, created_at, last_login_at, login_count
          FROM users ORDER BY last_login_at DESC`
       )
       .all();
@@ -939,6 +1075,7 @@ export function createAuthRouter(options: {
     }
     const updated = getSiteSettings();
     options.onThemeUpdated(updated);
+    options.onOwnerDataChanged?.('settings_updated');
     res.json({ settings: updated });
   });
 

@@ -24,79 +24,189 @@ function getCtx(): AudioContext | null {
   }
 }
 
+let masterComp: DynamicsCompressorNode | null = null;
+
+function getOut(ctx: AudioContext): AudioNode {
+  if (!masterComp) {
+    masterComp = ctx.createDynamicsCompressor();
+    masterComp.threshold.setValueAtTime(-12, ctx.currentTime);
+    masterComp.knee.setValueAtTime(18, ctx.currentTime);
+    masterComp.ratio.setValueAtTime(4, ctx.currentTime);
+    masterComp.attack.setValueAtTime(0.002, ctx.currentTime);
+    masterComp.release.setValueAtTime(0.12, ctx.currentTime);
+    masterComp.connect(ctx.destination);
+  }
+  return masterComp;
+}
+
+/** Suara ujung stik (leather tip + kayu maple) memukul bola putih */
+export function playPoolCueHit(power = 0.65) {
+  const ctx = getCtx();
+  if (!ctx || !noiseBuffer) return;
+  const now = ctx.currentTime;
+  const out = getOut(ctx);
+  const p = Math.min(1, Math.max(0.15, power));
+
+  // Transien ujung kulit & kapur stik
+  const tipNoise = ctx.createBufferSource();
+  tipNoise.buffer = noiseBuffer;
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(1650 + p * 600, now);
+  bp.Q.setValueAtTime(1.9, now);
+  const nGain = ctx.createGain();
+  nGain.gain.setValueAtTime(0.28 * p + 0.08, now);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.024);
+  tipNoise.connect(bp).connect(nGain).connect(out);
+  tipNoise.start(now);
+  tipNoise.stop(now + 0.03);
+
+  // Resonansi kayu maple stik
+  const wood = ctx.createOscillator();
+  const wGain = ctx.createGain();
+  wood.type = 'triangle';
+  wood.frequency.setValueAtTime(360 + p * 80, now);
+  wood.frequency.exponentialRampToValueAtTime(128, now + 0.048);
+  wGain.gain.setValueAtTime(0.22 * p + 0.06, now);
+  wGain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+  wood.connect(wGain).connect(out);
+  wood.start(now);
+  wood.stop(now + 0.06);
+
+  // Hentakan awal bola putih
+  const hit = ctx.createOscillator();
+  const hGain = ctx.createGain();
+  hit.type = 'sine';
+  hit.frequency.setValueAtTime(1320, now);
+  hit.frequency.exponentialRampToValueAtTime(520, now + 0.018);
+  hGain.gain.setValueAtTime(0.16 * p + 0.04, now);
+  hGain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
+  hit.connect(hGain).connect(out);
+  hit.start(now);
+  hit.stop(now + 0.026);
+}
+
 /** Suara benturan bola biliar fenolik yang realistis */
 export function playPoolClack(intensity = 0.7) {
   const ctx = getCtx();
   if (!ctx || !noiseBuffer) return;
   const now = ctx.currentTime;
-  const vol = Math.min(0.55, Math.max(0.1, intensity * 0.48));
+  const out = getOut(ctx);
+  const vol = Math.min(0.62, Math.max(0.08, intensity * 0.54));
 
-  // Transien benturan keras (noise terfilter tajam)
+  // Transien benturan keras resin fenolik
   const noise = ctx.createBufferSource();
   noise.buffer = noiseBuffer;
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
-  bp.frequency.setValueAtTime(2700 + Math.random() * 450, now);
-  bp.Q.setValueAtTime(2.6, now);
+  bp.frequency.setValueAtTime(3200 + Math.random() * 650, now);
+  bp.Q.setValueAtTime(3.2, now);
   const nGain = ctx.createGain();
-  nGain.gain.setValueAtTime(vol * 0.85, now);
-  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.014);
-  noise.connect(bp).connect(nGain).connect(ctx.destination);
+  nGain.gain.setValueAtTime(vol * 0.9, now);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.012);
+  noise.connect(bp).connect(nGain).connect(out);
   noise.start(now);
-  noise.stop(now + 0.018);
+  noise.stop(now + 0.016);
 
-  // Resonansi bodi bola resin fenolik
+  // Resonansi tajam bodi bola (2.3kHz + 680Hz)
   const osc1 = ctx.createOscillator();
   const g1 = ctx.createGain();
   osc1.type = 'sine';
-  osc1.frequency.setValueAtTime(2150 + Math.random() * 220, now);
-  osc1.frequency.exponentialRampToValueAtTime(920, now + 0.022);
-  g1.gain.setValueAtTime(vol * 0.4, now);
-  g1.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
-  osc1.connect(g1).connect(ctx.destination);
+  osc1.frequency.setValueAtTime(2350 + Math.random() * 260, now);
+  osc1.frequency.exponentialRampToValueAtTime(1020, now + 0.02);
+  g1.gain.setValueAtTime(vol * 0.44, now);
+  g1.gain.exponentialRampToValueAtTime(0.001, now + 0.026);
+  osc1.connect(g1).connect(out);
   osc1.start(now);
-  osc1.stop(now + 0.032);
+  osc1.stop(now + 0.03);
 
   const osc2 = ctx.createOscillator();
   const g2 = ctx.createGain();
   osc2.type = 'triangle';
-  osc2.frequency.setValueAtTime(590 + Math.random() * 90, now);
-  osc2.frequency.exponentialRampToValueAtTime(240, now + 0.03);
-  g2.gain.setValueAtTime(vol * 0.25, now);
-  g2.gain.exponentialRampToValueAtTime(0.001, now + 0.034);
-  osc2.connect(g2).connect(ctx.destination);
+  osc2.frequency.setValueAtTime(690 + Math.random() * 110, now);
+  osc2.frequency.exponentialRampToValueAtTime(280, now + 0.026);
+  g2.gain.setValueAtTime(vol * 0.24, now);
+  g2.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+  osc2.connect(g2).connect(out);
   osc2.start(now);
-  osc2.stop(now + 0.038);
+  osc2.stop(now + 0.034);
 }
 
-/** Suara bola masuk ke lubang meja biliar (leather pocket thud) */
+/** Suara pantulan bola pada bantalan karet & rel kayu meja biliar */
+export function playPoolRailBounce(intensity = 0.5) {
+  const ctx = getCtx();
+  if (!ctx || !noiseBuffer) return;
+  const now = ctx.currentTime;
+  const out = getOut(ctx);
+  const vol = Math.min(0.45, Math.max(0.06, intensity * 0.36));
+
+  const thump = ctx.createOscillator();
+  const tGain = ctx.createGain();
+  thump.type = 'sine';
+  thump.frequency.setValueAtTime(125 + Math.random() * 20, now);
+  thump.frequency.exponentialRampToValueAtTime(48, now + 0.055);
+  tGain.gain.setValueAtTime(vol * 0.85, now);
+  tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+  thump.connect(tGain).connect(out);
+  thump.start(now);
+  thump.stop(now + 0.07);
+
+  const rub = ctx.createBufferSource();
+  rub.buffer = noiseBuffer;
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.setValueAtTime(420, now);
+  const rGain = ctx.createGain();
+  rGain.gain.setValueAtTime(vol * 0.45, now);
+  rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.035);
+  rub.connect(lp).connect(rGain).connect(out);
+  rub.start(now);
+  rub.stop(now + 0.04);
+}
+
+/** Suara bola masuk ke lubang meja biliar (leather pocket drop & net rattle) */
 export function playPoolPocket() {
   const ctx = getCtx();
   if (!ctx || !noiseBuffer) return;
   const now = ctx.currentTime;
+  const out = getOut(ctx);
 
+  // Jatuh ke bibir karet/kulit lubang
   const thud = ctx.createOscillator();
   const tGain = ctx.createGain();
   thud.type = 'sine';
-  thud.frequency.setValueAtTime(145, now);
-  thud.frequency.exponentialRampToValueAtTime(52, now + 0.11);
-  tGain.gain.setValueAtTime(0.32, now);
-  tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-  thud.connect(tGain).connect(ctx.destination);
+  thud.frequency.setValueAtTime(160, now);
+  thud.frequency.exponentialRampToValueAtTime(54, now + 0.12);
+  tGain.gain.setValueAtTime(0.36, now);
+  tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+  thud.connect(tGain).connect(out);
   thud.start(now);
-  thud.stop(now + 0.14);
+  thud.stop(now + 0.15);
 
+  // Pantulan kecil kedua di dasar jaring/rel kantong
+  const bounce2 = ctx.createOscillator();
+  const b2Gain = ctx.createGain();
+  bounce2.type = 'triangle';
+  bounce2.frequency.setValueAtTime(240, now + 0.065);
+  bounce2.frequency.exponentialRampToValueAtTime(88, now + 0.15);
+  b2Gain.gain.setValueAtTime(0.18, now + 0.065);
+  b2Gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+  bounce2.connect(b2Gain).connect(out);
+  bounce2.start(now + 0.065);
+  bounce2.stop(now + 0.18);
+
+  // Gesekan kulit/jaring kantong
   const rattle = ctx.createBufferSource();
   rattle.buffer = noiseBuffer;
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.setValueAtTime(620, now + 0.03);
+  lp.frequency.setValueAtTime(680, now + 0.025);
   const rGain = ctx.createGain();
-  rGain.gain.setValueAtTime(0.14, now + 0.03);
-  rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-  rattle.connect(lp).connect(rGain).connect(ctx.destination);
-  rattle.start(now + 0.03);
-  rattle.stop(now + 0.13);
+  rGain.gain.setValueAtTime(0.16, now + 0.025);
+  rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+  rattle.connect(lp).connect(rGain).connect(out);
+  rattle.start(now + 0.025);
+  rattle.stop(now + 0.17);
 }
 
 /** Suara ketukan kayu alami untuk bidak Catur & Ludo */
@@ -128,6 +238,58 @@ export function playWoodTap() {
   osc.connect(gain).connect(ctx.destination);
   osc.start(now);
   osc.stop(now + 0.07);
+}
+
+/** Suara batu domino diletakkan di meja kayu/beludru */
+export function playDominoClack() {
+  const ctx = getCtx();
+  if (!ctx || !noiseBuffer) return;
+  const now = ctx.currentTime;
+  const out = getOut(ctx);
+
+  const noise = ctx.createBufferSource();
+  noise.buffer = noiseBuffer;
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(1850, now);
+  bp.Q.setValueAtTime(2.4, now);
+  const nGain = ctx.createGain();
+  nGain.gain.setValueAtTime(0.24, now);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
+  noise.connect(bp).connect(nGain).connect(out);
+  noise.start(now);
+  noise.stop(now + 0.026);
+
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(580, now);
+  osc.frequency.exponentialRampToValueAtTime(190, now + 0.04);
+  gain.gain.setValueAtTime(0.22, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+  osc.connect(gain).connect(out);
+  osc.start(now);
+  osc.stop(now + 0.05);
+}
+
+/** Suara kartu remi ditepuk/diambil */
+export function playCardSnap() {
+  const ctx = getCtx();
+  if (!ctx || !noiseBuffer) return;
+  const now = ctx.currentTime;
+  const out = getOut(ctx);
+
+  const noise = ctx.createBufferSource();
+  noise.buffer = noiseBuffer;
+  const hp = ctx.createBiquadFilter();
+  hp.type = 'highpass';
+  hp.frequency.setValueAtTime(1200, now);
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0.18, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+  noise.connect(hp).connect(gain).connect(out);
+  noise.start(now);
+  noise.stop(now + 0.05);
 }
 
 /** Suara dadu bergulir di atas papan kayu secara bertahap */

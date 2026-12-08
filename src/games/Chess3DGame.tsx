@@ -3,8 +3,9 @@ import { Chess, Square } from 'chess.js';
 import { RotateCcw } from 'lucide-react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { ChessState, GraphicsQuality } from '../../shared/gameTypes';
+import { ChessState, GraphicsQuality, RoomPlayer } from '../../shared/gameTypes';
 import { GameOverlayChrome } from '../components/GameOverlayChrome';
+import { PlayerAvatar } from '../components/PlayerAvatar';
 import { fitOrbitCameraToBoard } from '../utils/cameraFit';
 import { playWoodTap } from '../utils/soundFx';
 import { createStudioScene, createWoodTexture, StudioRig } from '../utils/threeSetup';
@@ -12,6 +13,7 @@ import { getChessHintMove, getMovableChessSquares } from './gameGuides';
 
 interface Chess3DGameProps {
   chessState: ChessState;
+  players?: RoomPlayer[];
   mySeat: number | null;
   graphicsQuality: GraphicsQuality;
   easyMode: boolean;
@@ -29,25 +31,25 @@ function squareToWorld(sq: string): [number, number] {
   return [(file - 3.5) * SQ_SIZE, (3.5 - rank) * SQ_SIZE];
 }
 
-/** Membuat geometri bidak Staunton 3D dengan LatheGeometry. */
+/** Membuat geometri dasar bidak Staunton 3D dengan LatheGeometry. */
 function createStauntonGeometry(type: string): THREE.BufferGeometry {
   const profiles: Record<string, Array<[number, number]>> = {
-    p: [[0, 0], [0.068, 0], [0.068, 0.02], [0.048, 0.035], [0.026, 0.11], [0.036, 0.125], [0.022, 0.135], [0.038, 0.17], [0.025, 0.2], [0, 0.21]],
-    r: [[0, 0], [0.078, 0], [0.078, 0.022], [0.056, 0.045], [0.042, 0.16], [0.058, 0.19], [0.058, 0.235], [0.042, 0.235], [0.042, 0.215], [0, 0.215]],
-    n: [[0, 0], [0.076, 0], [0.076, 0.024], [0.052, 0.045], [0.038, 0.11], [0.052, 0.17], [0.032, 0.24], [0.012, 0.255], [0, 0.255]],
-    b: [[0, 0], [0.074, 0], [0.074, 0.022], [0.05, 0.045], [0.028, 0.16], [0.045, 0.2], [0.036, 0.25], [0.016, 0.28], [0, 0.295]],
-    q: [[0, 0], [0.082, 0], [0.082, 0.025], [0.058, 0.05], [0.03, 0.2], [0.052, 0.24], [0.062, 0.29], [0.04, 0.31], [0.018, 0.33], [0, 0.34]],
-    k: [[0, 0], [0.086, 0], [0.086, 0.026], [0.06, 0.052], [0.034, 0.22], [0.058, 0.27], [0.054, 0.32], [0.024, 0.35], [0.024, 0.385], [0, 0.39]],
+    p: [[0, 0], [0.068, 0], [0.068, 0.02], [0.048, 0.035], [0.025, 0.11], [0.038, 0.125], [0.022, 0.135], [0.04, 0.172], [0.024, 0.2], [0, 0.208]],
+    r: [[0, 0], [0.078, 0], [0.078, 0.022], [0.056, 0.045], [0.044, 0.165], [0.06, 0.195], [0.06, 0.22], [0, 0.22]],
+    n: [[0, 0], [0.076, 0], [0.076, 0.024], [0.052, 0.045], [0.036, 0.09], [0, 0.105]],
+    b: [[0, 0], [0.074, 0], [0.074, 0.022], [0.05, 0.045], [0.028, 0.155], [0.046, 0.195], [0.034, 0.245], [0.014, 0.275], [0, 0.285]],
+    q: [[0, 0], [0.082, 0], [0.082, 0.025], [0.058, 0.05], [0.03, 0.2], [0.054, 0.245], [0.062, 0.285], [0.032, 0.305], [0, 0.31]],
+    k: [[0, 0], [0.086, 0], [0.086, 0.026], [0.06, 0.052], [0.034, 0.215], [0.058, 0.265], [0.054, 0.31], [0.026, 0.335], [0, 0.34]],
   };
   const pts = (profiles[type] || profiles.p).map(([r, y]) => new THREE.Vector2(r, y));
   return new THREE.LatheGeometry(pts, 28);
 }
 
-/** Membuat tekstur simbol mahkota/jenis bidak agar jelas dikenali dari pandangan atas. */
+/** Membuat tekstur lencana simbol atas berkontras tinggi agar jenis bidak langsung terbaca dari atas. */
 function createTopSymbolTexture(type: string, isWhite: boolean): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 96;
-  canvas.height = 96;
+  canvas.width = 112;
+  canvas.height = 112;
   const ctx = canvas.getContext('2d')!;
   const symbols: Record<string, string> = {
     k: '♔',
@@ -55,14 +57,26 @@ function createTopSymbolTexture(type: string, isWhite: boolean): THREE.CanvasTex
     r: '♖',
     b: '♗',
     n: '♘',
-    p: '●',
+    p: '♟',
   };
-  ctx.clearRect(0, 0, 96, 96);
-  ctx.fillStyle = isWhite ? '#3b2412' : '#f3d285';
-  ctx.font = 'bold 54px serif';
+  ctx.clearRect(0, 0, 112, 112);
+
+  // Latar lingkaran kontras tinggi
+  ctx.fillStyle = isWhite ? 'rgba(255, 250, 235, 0.92)' : 'rgba(15, 23, 42, 0.92)';
+  ctx.beginPath();
+  ctx.arc(56, 56, 40, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = isWhite ? '#78350f' : '#fbbf24';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.fillStyle = isWhite ? '#291508' : '#fef08a';
+  ctx.font = 'bold 50px serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(symbols[type] || '●', 48, 50);
+  ctx.fillText(symbols[type] || '♟', 56, 59);
+
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -70,6 +84,7 @@ function createTopSymbolTexture(type: string, isWhite: boolean): THREE.CanvasTex
 
 export const Chess3DGame: React.FC<Chess3DGameProps> = ({
   chessState,
+  players = [],
   mySeat,
   graphicsQuality,
   easyMode,
@@ -131,11 +146,12 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     if (h) {
       setHintMove(h);
       setEventBanner(`Saran: ${h.from.toUpperCase()} → ${h.to.toUpperCase()} (${h.reason})`);
-      window.setTimeout(() => setEventBanner(null), 2600);
+      const t = window.setTimeout(() => setEventBanner(null), 2600);
+      return () => clearTimeout(t);
     }
   }, [hintSignal]);
 
-  // Deteksi kejadian penting catur (Skak, Bidak dimakan, Promosi, Skakmat) tanpa suara ganda saat move optimistik
+  // Deteksi kejadian penting catur (Skak, Bidak dimakan, Promosi, Skakmat)
   useEffect(() => {
     const prevMoveCount = stateRef.current.moveHistory.length;
     const wasOptimistic = optimisticFenRef.current === chessState.fen;
@@ -187,7 +203,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
+    controls.dampingFactor = 0.12;
     controls.enablePan = false;
     controls.minDistance = 1.45;
     controls.maxDistance = 6.0;
@@ -232,9 +248,9 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     baseFrame.castShadow = true;
     scene.add(baseFrame);
 
-    // 64 Petak papan catur bernuansa kayu klasik hangat (tidak silau)
-    const lightSqMat = new THREE.MeshStandardMaterial({ color: 0xdcc7a1, roughness: 0.58 });
-    const darkSqMat = new THREE.MeshStandardMaterial({ color: 0x52301c, roughness: 0.58 });
+    // 64 Petak papan catur bernuansa kayu klasik hangat
+    const lightSqMat = new THREE.MeshStandardMaterial({ color: 0xe6d4b2, roughness: 0.56 });
+    const darkSqMat = new THREE.MeshStandardMaterial({ color: 0x5c3620, roughness: 0.56 });
     const sqGeo = new THREE.BoxGeometry(SQ_SIZE, 0.02, SQ_SIZE);
     const squareMeshes: THREE.Mesh[] = [];
 
@@ -253,13 +269,13 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       }
     }
 
-    // Penanda sorotan
+    // Penanda sorotan hanya pada bidak yang di-klik
     const selectRing = new THREE.Mesh(
       new THREE.RingGeometry(SQ_SIZE * 0.36, SQ_SIZE * 0.46, 24),
-      new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x22c55e, side: THREE.DoubleSide })
     );
     selectRing.rotation.x = -Math.PI / 2;
-    selectRing.position.y = BOARD_Y + 0.018;
+    selectRing.position.y = BOARD_Y + 0.019;
     selectRing.visible = false;
     scene.add(selectRing);
 
@@ -287,19 +303,19 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     for (let i = 0; i < 32; i++) {
       const dot = new THREE.Mesh(dotGeo, dotMat);
       dot.rotation.x = -Math.PI / 2;
-      dot.position.y = BOARD_Y + 0.019;
+      dot.position.y = BOARD_Y + 0.02;
       dot.visible = false;
       scene.add(dot);
       legalDots.push(dot);
     }
 
     const movableRings: THREE.Mesh[] = [];
-    const movableGeo = new THREE.RingGeometry(SQ_SIZE * 0.34, SQ_SIZE * 0.42, 20);
-    const movableMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
+    const movableGeo = new THREE.RingGeometry(SQ_SIZE * 0.36, SQ_SIZE * 0.44, 20);
+    const movableMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.72, side: THREE.DoubleSide });
     for (let i = 0; i < 16; i++) {
       const r = new THREE.Mesh(movableGeo, movableMat);
       r.rotation.x = -Math.PI / 2;
-      r.position.y = BOARD_Y + 0.017;
+      r.position.y = BOARD_Y + 0.0185;
       r.visible = false;
       scene.add(r);
       movableRings.push(r);
@@ -312,13 +328,13 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     const hintToRing = hintFromRing.clone();
     hintFromRing.rotation.x = -Math.PI / 2;
     hintToRing.rotation.x = -Math.PI / 2;
-    hintFromRing.position.y = BOARD_Y + 0.02;
-    hintToRing.position.y = BOARD_Y + 0.02;
+    hintFromRing.position.y = BOARD_Y + 0.021;
+    hintToRing.position.y = BOARD_Y + 0.021;
     hintFromRing.visible = false;
     hintToRing.visible = false;
     scene.add(hintFromRing, hintToRing);
 
-    // Bidak Staunton 3D + lencana simbol atas agar langsung jelas dari pandangan top-down
+    // Geometri pahatan detail khas tiap jenis bidak catur agar langsung jelas dari sudut manapun
     const pieceGeos: Record<string, THREE.BufferGeometry> = {
       p: createStauntonGeometry('p'),
       r: createStauntonGeometry('r'),
@@ -327,10 +343,26 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       q: createStauntonGeometry('q'),
       k: createStauntonGeometry('k'),
     };
-    const pieceHeights: Record<string, number> = { p: 0.212, r: 0.237, n: 0.257, b: 0.297, q: 0.342, k: 0.392 };
-    const capGeo = new THREE.PlaneGeometry(SQ_SIZE * 0.44, SQ_SIZE * 0.44);
-    const whiteMat = new THREE.MeshPhysicalMaterial({ color: 0xece0c8, roughness: 0.28, clearcoat: 0.35 });
-    const blackMat = new THREE.MeshPhysicalMaterial({ color: 0x1c1f29, roughness: 0.25, clearcoat: 0.45 });
+    const merlonGeo = new THREE.BoxGeometry(0.026, 0.028, 0.026);
+    const knightNeckGeo = new THREE.BoxGeometry(0.056, 0.135, 0.072);
+    const knightHeadGeo = new THREE.BoxGeometry(0.05, 0.056, 0.105);
+    const knightEarGeo = new THREE.ConeGeometry(0.014, 0.038, 6);
+    const bishopOrbGeo = new THREE.SphereGeometry(0.018, 10, 10);
+    const queenSpikeGeo = new THREE.ConeGeometry(0.014, 0.042, 8);
+    const kingCrossVGeo = new THREE.BoxGeometry(0.022, 0.068, 0.022);
+    const kingCrossHGeo = new THREE.BoxGeometry(0.058, 0.02, 0.022);
+
+    const pieceHeights: Record<string, number> = {
+      p: 0.214,
+      r: 0.252,
+      n: 0.268,
+      b: 0.305,
+      q: 0.352,
+      k: 0.415,
+    };
+    const capGeo = new THREE.PlaneGeometry(SQ_SIZE * 0.56, SQ_SIZE * 0.56);
+    const whiteMat = new THREE.MeshPhysicalMaterial({ color: 0xf5ecd9, roughness: 0.24, clearcoat: 0.4 });
+    const blackMat = new THREE.MeshPhysicalMaterial({ color: 0x1f2430, roughness: 0.22, clearcoat: 0.5 });
 
     const capMats: Record<string, THREE.MeshBasicMaterial> = {};
     for (const t of ['p', 'r', 'n', 'b', 'q', 'k']) {
@@ -349,18 +381,21 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
     let lastAnimatedKey = '';
     let glideAnim: {
-      mesh: THREE.Mesh;
-      cap: THREE.Mesh;
+      group: THREE.Group;
       fromX: number;
       fromZ: number;
       toX: number;
       toZ: number;
       baseY: number;
-      capOffsetY: number;
       progress: number;
     } | null = null;
 
-    /** Menyinkronkan model bidak 3D dengan posisi FEN terbaru serta animasi meluncur real-time. */
+    const markSquareInteractive = (obj: THREE.Object3D, sq: string) => {
+      obj.userData.square = sq;
+      obj.layers.enable(1);
+    };
+
+    /** Menyinkronkan model bidak 3D sculpted + pedestal KITA vs MUSUH dengan FEN terbaru. */
     const syncPiecesFromFen = () => {
       while (piecesGroup.children.length > 0) {
         piecesGroup.remove(piecesGroup.children[0]);
@@ -373,6 +408,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       if (lmKey) lastAnimatedKey = lmKey;
 
       const board = chessRef.current.board();
+
       for (let r = 0; r < 8; r++) {
         for (let f = 0; f < 8; f++) {
           const piece = board[r][f];
@@ -380,37 +416,87 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
           const rank = 8 - r;
           const sq = `${String.fromCharCode(97 + f)}${rank}`;
           const [wx, wz] = squareToWorld(sq);
+          const mat = piece.color === 'w' ? whiteMat : blackMat;
 
-          const mesh = new THREE.Mesh(pieceGeos[piece.type], piece.color === 'w' ? whiteMat : blackMat);
-          mesh.position.set(wx, BOARD_Y + 0.015, wz);
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          mesh.userData.square = sq;
-          mesh.layers.enable(1);
-          piecesGroup.add(mesh);
+          const pGroup = new THREE.Group();
+          pGroup.position.set(wx, BOARD_Y + 0.015, wz);
+          markSquareInteractive(pGroup, sq);
 
-          // Simbol pengenal di puncak bidak untuk pandangan atas
+          // Badan utama bidak
+          const body = new THREE.Mesh(pieceGeos[piece.type], mat);
+          body.castShadow = true;
+          body.receiveShadow = true;
+          markSquareInteractive(body, sq);
+          pGroup.add(body);
+
+          // Pahatan ciri khas tiap jenis bidak
+          if (piece.type === 'r') {
+            for (const [mx, mz] of [[-0.036, -0.036], [0.036, -0.036], [-0.036, 0.036], [0.036, 0.036]]) {
+              const m = new THREE.Mesh(merlonGeo, mat);
+              m.position.set(mx, 0.232, mz);
+              m.castShadow = true;
+              markSquareInteractive(m, sq);
+              pGroup.add(m);
+            }
+          } else if (piece.type === 'n') {
+            // Kuda dipahat menghadap lawan (Tim Putih hadap -Z, Tim Hitam hadap +Z)
+            const dirZ = piece.color === 'w' ? -1 : 1;
+            const neck = new THREE.Mesh(knightNeckGeo, mat);
+            neck.position.set(0, 0.145, dirZ * 0.006);
+            neck.rotation.x = dirZ * -0.25;
+            neck.castShadow = true;
+            markSquareInteractive(neck, sq);
+
+            const head = new THREE.Mesh(knightHeadGeo, mat);
+            head.position.set(0, 0.212, dirZ * 0.032);
+            head.rotation.x = dirZ * 0.35;
+            head.castShadow = true;
+            markSquareInteractive(head, sq);
+
+            const earL = new THREE.Mesh(knightEarGeo, mat);
+            const earR = new THREE.Mesh(knightEarGeo, mat);
+            earL.position.set(-0.018, 0.246, -dirZ * 0.006);
+            earR.position.set(0.018, 0.246, -dirZ * 0.006);
+            pGroup.add(neck, head, earL, earR);
+          } else if (piece.type === 'b') {
+            const orb = new THREE.Mesh(bishopOrbGeo, mat);
+            orb.position.y = 0.288;
+            pGroup.add(orb);
+          } else if (piece.type === 'q') {
+            for (let i = 0; i < 6; i++) {
+              const a = (i / 6) * Math.PI * 2;
+              const spike = new THREE.Mesh(queenSpikeGeo, mat);
+              spike.position.set(Math.cos(a) * 0.042, 0.318, Math.sin(a) * 0.042);
+              pGroup.add(spike);
+            }
+          } else if (piece.type === 'k') {
+            const cv = new THREE.Mesh(kingCrossVGeo, mat);
+            cv.position.y = 0.372;
+            const ch = new THREE.Mesh(kingCrossHGeo, mat);
+            ch.position.y = 0.382;
+            pGroup.add(cv, ch);
+          }
+
+          // Lencana simbol atas untuk kemudahan identifikasi dari kamera atas
           const cap = new THREE.Mesh(capGeo, capMats[`${piece.color}_${piece.type}`]);
           cap.rotation.x = -Math.PI / 2;
           if (flipBoard) cap.rotation.z = Math.PI;
-          cap.position.set(wx, BOARD_Y + 0.015 + pieceHeights[piece.type], wz);
-          cap.userData.square = sq;
-          cap.layers.enable(1);
-          piecesGroup.add(cap);
+          cap.position.y = pieceHeights[piece.type];
+          markSquareInteractive(cap, sq);
+          pGroup.add(cap);
+
+          piecesGroup.add(pGroup);
 
           if (shouldGlide && lm && sq === lm.to) {
             const [fx, fz] = squareToWorld(lm.from);
-            mesh.position.set(fx, BOARD_Y + 0.015, fz);
-            cap.position.set(fx, BOARD_Y + 0.015 + pieceHeights[piece.type], fz);
+            pGroup.position.set(fx, BOARD_Y + 0.015, fz);
             glideAnim = {
-              mesh,
-              cap,
+              group: pGroup,
               fromX: fx,
               fromZ: fz,
               toX: wx,
               toZ: wz,
               baseY: BOARD_Y + 0.015,
-              capOffsetY: pieceHeights[piece.type],
               progress: 0,
             };
           }
@@ -442,8 +528,8 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       if (hintRef.current && canAct) {
         const [hx, hz] = squareToWorld(hintRef.current.from);
         const [tx, tz] = squareToWorld(hintRef.current.to);
-        hintFromRing.position.set(hx, BOARD_Y + 0.02, hz);
-        hintToRing.position.set(tx, BOARD_Y + 0.02, tz);
+        hintFromRing.position.set(hx, BOARD_Y + 0.021, hz);
+        hintToRing.position.set(tx, BOARD_Y + 0.021, tz);
         hintFromRing.visible = true;
         hintToRing.visible = true;
       } else {
@@ -455,34 +541,20 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       if (!sel) {
         selectRing.visible = false;
         legalDots.forEach((d) => (d.visible = false));
-
-        if (canAct && easyModeRef.current) {
-          const movable = Array.from(getMovableChessSquares(st.fen));
-          movableRings.forEach((ring, i) => {
-            if (i < movable.length) {
-              const [mx, mz] = squareToWorld(movable[i]);
-              ring.position.set(mx, BOARD_Y + 0.017, mz);
-              ring.visible = true;
-            } else {
-              ring.visible = false;
-            }
-          });
-        } else {
-          movableRings.forEach((r) => (r.visible = false));
-        }
+        movableRings.forEach((r) => (r.visible = false));
         return;
       }
 
       movableRings.forEach((r) => (r.visible = false));
       const [sx, sz] = squareToWorld(sel);
-      selectRing.position.set(sx, BOARD_Y + 0.018, sz);
+      selectRing.position.set(sx, BOARD_Y + 0.019, sz);
       selectRing.visible = true;
 
       const moves = chessRef.current.moves({ square: sel as Square, verbose: true });
       legalDots.forEach((d, i) => {
         if (i < moves.length) {
           const [mx, mz] = squareToWorld(moves[i].to);
-          d.position.set(mx, BOARD_Y + 0.019, mz);
+          d.position.set(mx, BOARD_Y + 0.02, mz);
           d.material = moves[i].captured ? captureMat : dotMat;
           d.visible = true;
         } else {
@@ -520,9 +592,8 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
-      // Raycast petak papan & bidak 3D secara terpisah agar bidak tinggi tidak menghalangi klik petak di belakangnya
       const boardHits = raycaster.intersectObjects(squareMeshes, false);
-      const pieceHits = raycaster.intersectObjects(piecesGroup.children, false);
+      const pieceHits = raycaster.intersectObjects(piecesGroup.children, true);
       const sqFromBoard = boardHits[0]?.object.userData.square as string | undefined;
       const sqFromPiece = pieceHits[0]?.object.userData.square as string | undefined;
 
@@ -538,7 +609,6 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
           const payload: Record<string, unknown> = { type: 'move', from: currentSel, to: found.to };
           if (isPromo) payload.promotion = promotionRef.current;
 
-          // Terapkan langkah optimistik langsung di papan agar nol delay saat pemain menekan petak
           try {
             const moved = chessRef.current.move({
               from: currentSel as Square,
@@ -562,7 +632,6 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
         }
       }
 
-      // Pilih bidak milik sendiri (prioritaskan bidak 3D yang tersentuh lalu petak papan)
       const pickCandidate =
         (sqFromPiece && chessRef.current.get(sqFromPiece as Square)?.color === myColor ? sqFromPiece : undefined) ||
         (sqFromBoard && chessRef.current.get(sqFromBoard as Square)?.color === myColor ? sqFromBoard : undefined);
@@ -617,7 +686,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
     const tick = () => {
       if (disposed) return;
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const dt = Math.min(clock.getDelta(), 0.033);
       const targetFen = optimisticFenRef.current || stateRef.current.fen;
       if (targetFen !== lastFen) {
         lastFen = targetFen;
@@ -626,14 +695,13 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       }
 
       if (glideAnim) {
-        glideAnim.progress = Math.min(1, glideAnim.progress + dt / 0.38);
+        glideAnim.progress = Math.min(1, glideAnim.progress + dt / 0.24);
         const t = glideAnim.progress;
-        const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        const ease = 1 - Math.pow(1 - t, 3);
         const cx = glideAnim.fromX + (glideAnim.toX - glideAnim.fromX) * ease;
         const cz = glideAnim.fromZ + (glideAnim.toZ - glideAnim.fromZ) * ease;
-        const arc = Math.sin(t * Math.PI) * 0.13;
-        glideAnim.mesh.position.set(cx, glideAnim.baseY + arc, cz);
-        glideAnim.cap.position.set(cx, glideAnim.baseY + glideAnim.capOffsetY + arc, cz);
+        const arc = Math.sin(t * Math.PI) * 0.095;
+        glideAnim.group.position.set(cx, glideAnim.baseY + arc, cz);
         if (t >= 1) glideAnim = null;
       }
 
@@ -659,6 +727,14 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       darkSqMat.dispose();
       sqGeo.dispose();
       capGeo.dispose();
+      merlonGeo.dispose();
+      knightNeckGeo.dispose();
+      knightHeadGeo.dispose();
+      knightEarGeo.dispose();
+      bishopOrbGeo.dispose();
+      queenSpikeGeo.dispose();
+      kingCrossVGeo.dispose();
+      kingCrossHGeo.dispose();
       Object.values(capMats).forEach((m) => {
         m.map?.dispose();
         m.dispose();
@@ -679,6 +755,8 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
   const myColor = mySeat === null ? 'Penonton' : mySeat % 2 === 0 ? 'Tim Putih' : 'Tim Hitam';
   const isMyTurn = mySeat !== null && chessState.activeSeat === mySeat && !chessState.isCheckmate && !chessState.isDraw;
+  const pWhite = players.find((p) => p.seatIndex === 0);
+  const pBlack = players.find((p) => p.seatIndex === 1);
 
   const turnHint = chessState.isCheckmate || chessState.isDraw
     ? chessState.statusMessage
@@ -686,9 +764,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       ? 'Menunggu langkah lawan...'
       : selectedSquare
         ? `Bidak ${selectedSquare.toUpperCase()} dipilih — Sentuh titik hijau untuk melangkah`
-        : easyMode
-          ? 'Giliran kamu: pilih bidak bercahaya biru untuk melangkah'
-          : 'Giliran kamu: pilih bidak yang mau digerakkan';
+        : 'Giliran kamu: klik bidak yang mau digerakkan';
 
   return (
     <div className="relative h-full w-full overflow-hidden">
@@ -698,7 +774,37 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
         turnHint={turnHint}
         subInfo={myColor}
         isMyTurn={isMyTurn}
+        isFinished={chessState.isCheckmate || chessState.isDraw}
         eventBanner={eventBanner}
+        matchupStrip={
+          players.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-black/55 px-2.5 py-1 text-[10px] text-white shadow">
+              {[
+                { seat: 0, player: pWhite, team: 'Putih ♔' },
+                { seat: 1, player: pBlack, team: 'Hitam ♚' },
+              ].map(({ seat, player, team }) => {
+                if (!player) return null;
+                const isSelf = mySeat === seat;
+                return (
+                  <div key={seat} className="flex items-center gap-1.5">
+                    <PlayerAvatar
+                      displayName={player.displayName}
+                      avatarColor={player.avatarColor}
+                      avatarUrl={player.avatarUrl}
+                      isBot={player.isBot}
+                      size="xs"
+                      highlightRing={mySeat === null ? 'none' : isSelf ? 'self' : 'enemy'}
+                    />
+                    <span className={`font-bold ${isSelf ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      {isSelf ? 'KITA' : player.isBot ? 'BOT' : 'MUSUH'}
+                    </span>
+                    <span className="text-white/80">({team})</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : undefined
+        }
         cameraControls={{
           isTopCamera,
           onZoomIn: () => {

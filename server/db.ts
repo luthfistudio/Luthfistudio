@@ -24,6 +24,7 @@ db.exec(`
     password_hash TEXT,
     role TEXT NOT NULL DEFAULT 'player',
     avatar_color TEXT NOT NULL DEFAULT '#F59E0B',
+    avatar_url TEXT,
     points INTEGER NOT NULL DEFAULT 10000,
     owned_cues TEXT NOT NULL DEFAULT '["classic"]',
     owned_tables TEXT NOT NULL DEFAULT '["emerald_classic"]',
@@ -64,11 +65,12 @@ db.exec(`
   );
 `);
 
-// Safe migration for existing database files missing points/shop columns
+// Safe migration for existing database files missing points/shop/avatar columns
 const existingCols = new Set(
   (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
 );
 const columnMigrations: Array<[string, string]> = [
+  ['avatar_url', 'TEXT'],
   ['points', 'INTEGER NOT NULL DEFAULT 10000'],
   ['owned_cues', `TEXT NOT NULL DEFAULT '["classic"]'`],
   ['owned_tables', `TEXT NOT NULL DEFAULT '["emerald_classic"]'`],
@@ -107,6 +109,7 @@ export interface DbUser {
   password_hash: string | null;
   role: 'player' | 'owner';
   avatar_color: string;
+  avatar_url: string | null;
   points: number;
   owned_cues: string;
   owned_tables: string;
@@ -140,6 +143,7 @@ export function toPublicUser(user: DbUser): PublicUser {
     provider_handle: user.provider_handle,
     role: user.role,
     avatar_color: user.avatar_color,
+    avatar_url: user.avatar_url ?? null,
     points: typeof user.points === 'number' ? user.points : 10000,
     owned_cues: parseJsonStringArray(user.owned_cues, ['classic']),
     owned_tables: parseJsonStringArray(user.owned_tables, ['emerald_classic']),
@@ -156,6 +160,11 @@ export function toPublicUser(user: DbUser): PublicUser {
 export function getPublicUserById(userId: string): PublicUser | null {
   const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUser | undefined;
   return row ? toPublicUser(row) : null;
+}
+
+export function updateUserAvatar(userId: string, avatarUrl: string | null): PublicUser | null {
+  db.prepare('UPDATE users SET avatar_url = ? WHERE id = ?').run(avatarUrl, userId);
+  return getPublicUserById(userId);
 }
 
 export function adjustUserPoints(userId: string, delta: number): number {

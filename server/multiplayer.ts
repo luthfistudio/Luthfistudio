@@ -10,6 +10,7 @@ import {
   LudoState,
   MONOPOLY_TILES,
   MonopolyState,
+  PAWN_COLOR_OPTIONS,
   POOL_BET_OPTIONS,
   PoolBallState,
   PoolMode,
@@ -21,6 +22,23 @@ import {
   SnakesState,
 } from '../shared/gameTypes.ts';
 import { parseCookieValue } from './authRoutes.ts';
+import {
+  applyCangkulAction,
+  applyGapleAction,
+  applyQiuQiuAction,
+  createInitialCangkul,
+  createInitialGaple,
+  createInitialQiuQiu,
+  InternalCangkulState,
+  InternalGapleState,
+  InternalQiuQiuState,
+  pickCangkulBotAction,
+  pickGapleBotAction,
+  pickQiuQiuBotAction,
+  sanitizeCangkulState,
+  sanitizeGapleState,
+  sanitizeQiuQiuState,
+} from './cardDominoEngine.ts';
 import { adjustUserPoints, getPublicUserById, getUserByToken, PublicUser } from './db.ts';
 
 interface ClientConn {
@@ -47,6 +65,9 @@ interface InternalRoom {
   ludoState?: LudoState;
   monopolyState?: MonopolyState;
   snakesState?: SnakesState;
+  gapleState?: InternalGapleState;
+  qiuqiuState?: InternalQiuQiuState;
+  cangkulState?: InternalCangkulState;
   botTimer?: NodeJS.Timeout;
   tournamentTimer?: NodeJS.Timeout;
 }
@@ -231,7 +252,7 @@ function simulatePoolShot(
   const frames: Array<Array<{ id: number; x: number; z: number; pocketed: boolean }>> = [];
 
   const dt = 1 / 120;
-  const maxSteps = 540;
+  const maxSteps = 840;
 
   for (let step = 0; step < maxSteps; step++) {
     let anyMoving = false;
@@ -242,12 +263,20 @@ function simulatePoolShot(
       b.z += b.vz * dt;
 
       const spd = Math.hypot(b.vx, b.vz);
-      if (spd > 0.002) {
+      if (spd > 0.0012) {
         anyMoving = true;
-        const decel = Math.max(0, spd - 1.15 * dt);
-        const factor = decel / spd;
-        b.vx *= factor;
-        b.vz *= factor;
+        // Kombinasi hambatan kain beludru + perlambatan gelinding alami agar bola berhenti halus tanpa tersentak
+        const viscous = Math.exp(-0.42 * dt);
+        const rollingDecel = (0.34 + 0.36 * Math.min(1, spd / 1.4)) * dt;
+        const nextSpd = Math.max(0, spd * viscous - rollingDecel);
+        if (nextSpd <= 0.0012) {
+          b.vx = 0;
+          b.vz = 0;
+        } else {
+          const factor = nextSpd / spd;
+          b.vx *= factor;
+          b.vz *= factor;
+        }
       } else {
         b.vx = 0;
         b.vz = 0;
@@ -705,7 +734,10 @@ export function setupMultiplayerServer(server: http.Server) {
       name: r.name,
       gameType: r.gameType,
       poolMode: r.gameType === 'pool' ? r.poolMode : undefined,
-      betAmount: r.gameType === 'pool' ? r.betAmount : undefined,
+      betAmount:
+        r.gameType === 'pool' || r.gameType === 'gaple' || r.gameType === 'qiuqiu' || r.gameType === 'cangkul'
+          ? r.betAmount
+          : undefined,
       status: r.status,
       playerCount: r.players.length,
       maxPlayers: r.maxPlayers,
@@ -717,13 +749,22 @@ export function setupMultiplayerServer(server: http.Server) {
     broadcastAll({ type: 'room:list', rooms: getRoomSummaries() });
   }
 
-  function toSnapshot(room: InternalRoom): RoomSnapshot {
+  function toSnapshot(room: InternalRoom, viewerUserId?: string): RoomSnapshot {
+    const viewerSeat = viewerUserId
+      ? (room.players.find((p) => p.id === viewerUserId)?.seatIndex ?? null)
+      : null;
     return {
       id: room.id,
       name: room.name,
       gameType: room.gameType,
       poolMode: room.gameType === 'pool' ? room.poolMode : undefined,
-      betAmount: room.gameType === 'pool' ? room.betAmount : undefined,
+      betAmount:
+        room.gameType === 'pool' ||
+        room.gameType === 'gaple' ||
+        room.gameType === 'qiuqiu' ||
+        room.gameType === 'cangkul'
+          ? room.betAmount
+          : undefined,
       hostId: room.hostId,
       maxPlayers: room.maxPlayers,
       status: room.status,
@@ -734,14 +775,16 @@ export function setupMultiplayerServer(server: http.Server) {
       ludoState: room.ludoState,
       monopolyState: room.monopolyState,
       snakesState: room.snakesState,
+      gapleState: room.gapleState ? sanitizeGapleState(room.gapleState, viewerSeat) : undefined,
+      qiuqiuState: room.qiuqiuState ? sanitizeQiuQiuState(room.qiuqiuState, viewerSeat) : undefined,
+      cangkulState: room.cangkulState ? sanitizeCangkulState(room.cangkulState, viewerSeat) : undefined,
     };
   }
 
   function broadcastRoom(room: InternalRoom) {
-    const snapshot = toSnapshot(room);
     for (const c of clients.values()) {
       if (c.roomId === room.id) {
-        send(c.ws, { type: 'room:state', room: snapshot });
+        send(c.ws, { type: 'room:state', room: toSnapshot(room, c.user.id) });
       }
     }
   }
@@ -750,9 +793,9 @@ export function setupMultiplayerServer(server: http.Server) {
     const pool = room.poolState;
     if (!pool || pool.winnerSeat === null) return;
 
-    const lastShotAnimMs = Math.min(
-      4400,
-      Math.max(1000, Math.round(((pool.lastAnimationFrames?.length || 0) / 60) * 1000))
+    const lastShotAnimMs = Math.max(
+      600,
+      Math.round(((pool.lastAnimationFrames?.length || 0) / 60) * 1000)
     );
 
     if (pool.mode === 'tournament' && pool.tournament) {
@@ -776,8 +819,8 @@ export function setupMultiplayerServer(server: http.Server) {
             t.sf2
           );
           broadcastRoom(room);
-          scheduleBotTurn(room, 1400);
-        }, lastShotAnimMs + 2200);
+          scheduleBotTurn(room, 1100);
+        }, lastShotAnimMs + 1100);
         return;
       }
 
@@ -799,8 +842,8 @@ export function setupMultiplayerServer(server: http.Server) {
             t.finalPair
           );
           broadcastRoom(room);
-          scheduleBotTurn(room, 1400);
-        }, lastShotAnimMs + 2200);
+          scheduleBotTurn(room, 1100);
+        }, lastShotAnimMs + 1100);
         return;
       }
 
@@ -836,6 +879,22 @@ export function setupMultiplayerServer(server: http.Server) {
     broadcastRoom(room);
   }
 
+  function handleTableMatchFinished(room: InternalRoom, winnerSeat: number) {
+    room.status = 'finished';
+    const pot = room.betAmount * room.players.length;
+    if (pot > 0) {
+      const winner = room.players.find((p) => p.seatIndex === winnerSeat);
+      if (winner && !winner.isBot) {
+        adjustUserPoints(winner.id, pot);
+        syncPointsForRoom(room);
+      }
+      const winMsg = ` (+${pot.toLocaleString('id-ID')} Poin Pot!)`;
+      if (room.gapleState) room.gapleState.statusMessage += winMsg;
+      if (room.qiuqiuState) room.qiuqiuState.statusMessage += winMsg;
+      if (room.cangkulState) room.cangkulState.statusMessage += winMsg;
+    }
+  }
+
   function scheduleBotTurn(room: InternalRoom, customDelayMs?: number) {
     if (room.botTimer) {
       clearTimeout(room.botTimer);
@@ -854,7 +913,21 @@ export function setupMultiplayerServer(server: http.Server) {
             ? room.ludoState?.currentSeat
             : room.gameType === 'monopoly'
               ? room.monopolyState?.currentSeat
-              : room.snakesState?.currentSeat;
+              : room.gameType === 'snakes'
+                ? room.snakesState?.currentSeat
+                : room.gameType === 'gaple'
+                  ? room.gapleState?.winnerSeat !== null
+                    ? undefined
+                    : room.gapleState?.currentSeat
+                  : room.gameType === 'qiuqiu'
+                    ? room.qiuqiuState?.phase === 'bet_3' || room.qiuqiuState?.phase === 'bet_4'
+                      ? room.qiuqiuState?.currentSeat
+                      : undefined
+                    : room.gameType === 'cangkul'
+                      ? room.cangkulState?.winnerSeat !== null
+                        ? undefined
+                        : room.cangkulState?.currentSeat
+                      : undefined;
 
     if (currentSeat === undefined) return;
     const activePlayer = room.players.find((p) => p.seatIndex === currentSeat);
@@ -864,20 +937,26 @@ export function setupMultiplayerServer(server: http.Server) {
     if (delayMs === undefined) {
       if (room.gameType === 'pool' && room.poolState) {
         const animFrames = room.poolState.lastAnimationFrames?.length || 0;
-        const animMs = animFrames > 0 ? Math.min(4400, Math.max(900, Math.round((animFrames / 60) * 1000))) : 400;
-        delayMs = animMs + 1200;
+        const animMs = animFrames > 0 ? Math.max(500, Math.round((animFrames / 60) * 1000)) : 0;
+        delayMs = animMs > 0 ? animMs + 1350 : 1050;
       } else if (room.gameType === 'chess') {
         delayMs = 1250;
       } else if (room.gameType === 'ludo') {
-        delayMs = room.ludoState?.hasRolled ? 1200 : 1050;
+        delayMs = room.ludoState?.hasRolled ? 1050 : 1250;
       } else if (room.gameType === 'monopoly') {
         delayMs = room.monopolyState?.awaitingBuyTile !== null
-          ? 1250
+          ? 1350
           : room.monopolyState?.hasRolled
-            ? 1100
-            : 1050;
+            ? 1150
+            : 1250;
+      } else if (room.gameType === 'gaple') {
+        delayMs = 1150;
+      } else if (room.gameType === 'qiuqiu') {
+        delayMs = 1250;
+      } else if (room.gameType === 'cangkul') {
+        delayMs = 1100;
       } else {
-        delayMs = 1350;
+        delayMs = 1250;
       }
     }
 
@@ -969,6 +1048,33 @@ export function setupMultiplayerServer(server: http.Server) {
         }
       } else if (room.gameType === 'snakes' && room.snakesState) {
         applySnakesAction(room, activePlayer.seatIndex, { type: 'roll' });
+      } else if (room.gameType === 'gaple' && room.gapleState && room.gapleState.winnerSeat === null) {
+        const botAct = pickGapleBotAction(room.gapleState, activePlayer.seatIndex);
+        if (applyGapleAction(room.gapleState, activePlayer.seatIndex, botAct)) {
+          if (room.gapleState.winnerSeat !== null) {
+            handleTableMatchFinished(room, room.gapleState.winnerSeat);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room, botAct.type === 'draw' ? 950 : undefined);
+        }
+      } else if (room.gameType === 'qiuqiu' && room.qiuqiuState && room.qiuqiuState.winnerSeat === null) {
+        const botAct = pickQiuQiuBotAction(room.qiuqiuState, activePlayer.seatIndex);
+        if (applyQiuQiuAction(room.qiuqiuState, activePlayer.seatIndex, botAct, room.players)) {
+          if (room.qiuqiuState.winnerSeat !== null) {
+            handleTableMatchFinished(room, room.qiuqiuState.winnerSeat);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room);
+        }
+      } else if (room.gameType === 'cangkul' && room.cangkulState && room.cangkulState.winnerSeat === null) {
+        const botAct = pickCangkulBotAction(room.cangkulState, activePlayer.seatIndex);
+        if (applyCangkulAction(room.cangkulState, activePlayer.seatIndex, botAct)) {
+          if (room.cangkulState.winnerSeat !== null) {
+            handleTableMatchFinished(room, room.cangkulState.winnerSeat);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room, botAct.type === 'draw' ? 880 : undefined);
+        }
       }
     }, delayMs);
   }
@@ -990,7 +1096,7 @@ export function setupMultiplayerServer(server: http.Server) {
         ludo.currentSeat = nextActiveSeat(ludo.activeSeats, seat);
         ludo.statusMessage = `Tiga kali angka 6! Giliran pindah ke Pemain ${ludo.currentSeat + 1}.`;
         broadcastRoom(room);
-        scheduleBotTurn(room, 1400);
+        scheduleBotTurn(room, 1250);
         return;
       }
 
@@ -1001,11 +1107,11 @@ export function setupMultiplayerServer(server: http.Server) {
         ludo.currentSeat = nextActiveSeat(ludo.activeSeats, seat);
         ludo.statusMessage = `Dadu ${roll} — Tidak ada bidak bisa jalan. Giliran Pemain ${ludo.currentSeat + 1}.`;
         broadcastRoom(room);
-        scheduleBotTurn(room, 1350);
+        scheduleBotTurn(room, 1250);
       } else {
         ludo.statusMessage = `Pemain ${seat + 1} melempar dadu ${roll}! Pilih bidak untuk maju.`;
         broadcastRoom(room);
-        scheduleBotTurn(room, 1150);
+        scheduleBotTurn(room, 1050);
       }
       return;
     }
@@ -1059,7 +1165,7 @@ export function setupMultiplayerServer(server: http.Server) {
         ludo.statusMessage = `Giliran Pemain ${ludo.currentSeat + 1}.`;
       }
       broadcastRoom(room);
-      scheduleBotTurn(room, Math.max(1000, stepsMoved * 220 + 650));
+      scheduleBotTurn(room, Math.max(1250, stepsMoved * 120 + 1050));
     }
   }
 
@@ -1171,7 +1277,7 @@ export function setupMultiplayerServer(server: http.Server) {
       }
 
       broadcastRoom(room);
-      scheduleBotTurn(room, Math.max(1500, (d1 + d2) * 200 + 750));
+      scheduleBotTurn(room, Math.max(1300, (d1 + d2) * 115 + 1150));
       return;
     }
 
@@ -1183,7 +1289,7 @@ export function setupMultiplayerServer(server: http.Server) {
         m.awaitingBuyTile = null;
         m.statusMessage = `Pemain ${seat + 1} membeli ${tile.name} seharga $${tile.price}!`;
         broadcastRoom(room);
-        scheduleBotTurn(room);
+        scheduleBotTurn(room, 1150);
       }
       return;
     }
@@ -1192,7 +1298,7 @@ export function setupMultiplayerServer(server: http.Server) {
       m.awaitingBuyTile = null;
       m.statusMessage = `Pemain ${seat + 1} melewati pembelian.`;
       broadcastRoom(room);
-      scheduleBotTurn(room);
+      scheduleBotTurn(room, 1000);
       return;
     }
 
@@ -1216,7 +1322,7 @@ export function setupMultiplayerServer(server: http.Server) {
       m.currentSeat = nextMonopolySeat(m);
       m.statusMessage = `Giliran Pemain ${m.currentSeat + 1}.`;
       broadcastRoom(room);
-      scheduleBotTurn(room);
+      scheduleBotTurn(room, 1200);
     }
   }
 
@@ -1263,7 +1369,7 @@ export function setupMultiplayerServer(server: http.Server) {
 
     broadcastRoom(room);
     const hadSpecial = eventKind === 'ladder' || eventKind === 'snake';
-    scheduleBotTurn(room, Math.max(1600, roll * 210 + (hadSpecial ? 1150 : 650)));
+    scheduleBotTurn(room, Math.max(1250, roll * 115 + (hadSpecial ? 620 : 0) + 1050));
   }
 
   function startMatchInRoom(room: InternalRoom) {
@@ -1335,6 +1441,28 @@ export function setupMultiplayerServer(server: http.Server) {
       return false;
     }
 
+    const isTableBetGame =
+      room.gameType === 'gaple' || room.gameType === 'qiuqiu' || room.gameType === 'cangkul';
+    if (isTableBetGame && room.betAmount > 0) {
+      const humans = room.players.filter((p) => !p.isBot);
+      for (const h of humans) {
+        const fresh = getPublicUserById(h.id);
+        if (!fresh || fresh.points < room.betAmount) {
+          sendErrorToHost(
+            room,
+            `Poin ${h.displayName} tidak cukup untuk taruhan ${room.betAmount.toLocaleString('id-ID')} poin.`
+          );
+          return false;
+        }
+      }
+      for (const h of humans) {
+        adjustUserPoints(h.id, -room.betAmount);
+      }
+      syncPointsForRoom(room);
+    }
+
+    const tablePot = isTableBetGame ? room.betAmount * room.players.length : 0;
+
     room.status = 'playing';
     if (room.gameType === 'chess') {
       room.chess = new Chess();
@@ -1345,11 +1473,35 @@ export function setupMultiplayerServer(server: http.Server) {
       room.monopolyState = createInitialMonopoly(room.players);
     } else if (room.gameType === 'snakes') {
       room.snakesState = createInitialSnakes(room.players);
+    } else if (room.gameType === 'gaple') {
+      room.gapleState = createInitialGaple(room.players, room.maxPlayers === 2 ? 2 : 4);
+      room.gapleState.betAmount = room.betAmount;
+      room.gapleState.potAmount = tablePot;
+    } else if (room.gameType === 'qiuqiu') {
+      room.qiuqiuState = createInitialQiuQiu(room.players);
+      room.qiuqiuState.betAmount = room.betAmount;
+      room.qiuqiuState.potAmount = tablePot;
+    } else if (room.gameType === 'cangkul') {
+      room.cangkulState = createInitialCangkul(room.players, room.maxPlayers);
+      room.cangkulState.betAmount = room.betAmount;
+      room.cangkulState.potAmount = tablePot;
     }
     broadcastRoom(room);
     broadcastLobbyList();
     scheduleBotTurn(room);
     return true;
+  }
+
+  function notifyOwnersSync(reason = 'update') {
+    const stats = {
+      activeRooms: rooms.size,
+      onlinePlayers: clients.size,
+    };
+    for (const c of clients.values()) {
+      if (c.user.role === 'owner') {
+        send(c.ws, { type: 'owner:sync', reason, stats });
+      }
+    }
   }
 
   function sendErrorToHost(room: InternalRoom, message: string) {
@@ -1404,6 +1556,7 @@ export function setupMultiplayerServer(server: http.Server) {
 
     send(ws, { type: 'room:list', rooms: getRoomSummaries() });
     send(ws, { type: 'lobby:chat_history', messages: lobbyChatMessages.slice(-50) });
+    notifyOwnersSync('player_connected');
 
     ws.on('message', (raw) => {
       try {
@@ -1416,7 +1569,16 @@ export function setupMultiplayerServer(server: http.Server) {
 
           case 'room:create': {
             removeClientFromRoom(conn);
-            const gameType: GameType = ['pool', 'chess', 'ludo', 'monopoly', 'snakes'].includes(msg.gameType)
+            const gameType: GameType = [
+              'pool',
+              'chess',
+              'ludo',
+              'monopoly',
+              'snakes',
+              'gaple',
+              'qiuqiu',
+              'cangkul',
+            ].includes(msg.gameType)
               ? msg.gameType
               : 'pool';
             const poolMode: PoolMode =
@@ -1426,12 +1588,17 @@ export function setupMultiplayerServer(server: http.Server) {
                   ? 'tournament'
                   : '8ball';
             const rawBet = Number(msg.betAmount || 0);
+            const supportsBet =
+              gameType === 'pool' ||
+              gameType === 'gaple' ||
+              gameType === 'qiuqiu' ||
+              gameType === 'cangkul';
             const betAmount =
-              gameType === 'pool' && (POOL_BET_OPTIONS as readonly number[]).includes(rawBet)
+              supportsBet && (POOL_BET_OPTIONS as readonly number[]).includes(rawBet)
                 ? rawBet
                 : 0;
 
-            if (gameType === 'pool' && betAmount > 0) {
+            if (supportsBet && betAmount > 0) {
               const freshUser = getPublicUserById(user.id);
               if (!freshUser || freshUser.points < betAmount) {
                 send(ws, {
@@ -1442,7 +1609,8 @@ export function setupMultiplayerServer(server: http.Server) {
               }
             }
 
-            // Catur, Monopoly, dan Pool 8/9 Ball dibatasi 2 pemain; Pool Turnamen 4 pemain; Ludo & Ular Tangga hingga 4 pemain.
+            // Catur & Monopoly: 2 pemain; Pool Turnamen: 4 pemain; Gaple: 2 atau 4; QiuQiu: 2–6; Cangkul: hingga 8 pemain.
+            const requestedSlots = Number(msg.maxPlayers);
             const maxPlayers =
               gameType === 'chess' || gameType === 'monopoly'
                 ? 2
@@ -1450,7 +1618,17 @@ export function setupMultiplayerServer(server: http.Server) {
                   ? poolMode === 'tournament'
                     ? 4
                     : 2
-                  : 4;
+                  : gameType === 'gaple'
+                    ? requestedSlots === 2
+                      ? 2
+                      : 4
+                    : gameType === 'qiuqiu'
+                      ? requestedSlots === 2 || requestedSlots === 6
+                        ? requestedSlots
+                        : 4
+                      : gameType === 'cangkul'
+                        ? Math.max(2, Math.min(8, Number.isFinite(requestedSlots) ? requestedSlots : 8))
+                        : 4;
 
             const roomId = crypto.randomBytes(3).toString('hex').toUpperCase();
             const modeTag =
@@ -1460,7 +1638,9 @@ export function setupMultiplayerServer(server: http.Server) {
                   : poolMode === 'tournament'
                     ? 'TURNAMEN'
                     : '8 BALL'
-                : gameType.toUpperCase();
+                : gameType === 'qiuqiu'
+                  ? 'QIU QIU'
+                  : gameType.toUpperCase();
             const cleanName =
               typeof msg.name === 'string' && msg.name.trim().length > 0
                 ? msg.name.trim().slice(0, 32)
@@ -1477,10 +1657,11 @@ export function setupMultiplayerServer(server: http.Server) {
               status: 'waiting',
               players: [
                 {
-                  id: user.id,
-                  username: user.username,
-                  displayName: user.display_name,
-                  avatarColor: user.avatar_color,
+                  id: conn.user.id,
+                  username: conn.user.username,
+                  displayName: conn.user.display_name,
+                  avatarColor: conn.user.avatar_color,
+                  avatarUrl: conn.user.avatar_url ?? null,
                   seatIndex: 0,
                   micEnabled: false,
                   isSpeaking: false,
@@ -1491,13 +1672,19 @@ export function setupMultiplayerServer(server: http.Server) {
             };
 
             if (msg.withBot) {
-              const botsToAdd = gameType === 'pool' && poolMode === 'tournament' ? 3 : 1;
+              const botsToAdd =
+                gameType === 'pool' && poolMode === 'tournament'
+                  ? 3
+                  : gameType === 'gaple' || gameType === 'qiuqiu' || gameType === 'cangkul'
+                    ? Math.max(1, maxPlayers - 1)
+                    : 1;
               for (let b = 1; b <= botsToAdd; b++) {
                 room.players.push({
                   id: `bot_${crypto.randomBytes(3).toString('hex')}`,
                   username: `bot_${b}`,
                   displayName: botsToAdd > 1 ? `Bot Arena ${b}` : 'Bot Arena',
                   avatarColor: '#64748B',
+                  avatarUrl: 'bot:arena',
                   seatIndex: b,
                   micEnabled: false,
                   isSpeaking: false,
@@ -1536,7 +1723,12 @@ export function setupMultiplayerServer(server: http.Server) {
               send(ws, { type: 'error', message: 'Room sudah penuh.' });
               break;
             }
-            if (room.gameType === 'pool' && room.betAmount > 0) {
+            const joinSupportsBet =
+              room.gameType === 'pool' ||
+              room.gameType === 'gaple' ||
+              room.gameType === 'qiuqiu' ||
+              room.gameType === 'cangkul';
+            if (joinSupportsBet && room.betAmount > 0) {
               const freshUser = getPublicUserById(user.id);
               if (!freshUser || freshUser.points < room.betAmount) {
                 send(ws, {
@@ -1553,10 +1745,11 @@ export function setupMultiplayerServer(server: http.Server) {
             while (takenSeats.has(freeSeat) && freeSeat < room.maxPlayers) freeSeat++;
 
             room.players.push({
-              id: user.id,
-              username: user.username,
-              displayName: user.display_name,
-              avatarColor: user.avatar_color,
+              id: conn.user.id,
+              username: conn.user.username,
+              displayName: conn.user.display_name,
+              avatarColor: conn.user.avatar_color,
+              avatarUrl: conn.user.avatar_url ?? null,
               seatIndex: freeSeat,
               micEnabled: false,
               isSpeaking: false,
@@ -1587,6 +1780,42 @@ export function setupMultiplayerServer(server: http.Server) {
             break;
           }
 
+          case 'room:config_slots': {
+            if (!conn.roomId) break;
+            const room = rooms.get(conn.roomId);
+            if (!room || room.hostId !== user.id || room.status !== 'waiting') break;
+            if (typeof msg.maxPlayers === 'number') {
+              const reqSlots = Number(msg.maxPlayers);
+              let nextMax = room.maxPlayers;
+              if (room.gameType === 'gaple') {
+                nextMax = reqSlots === 2 ? 2 : 4;
+              } else if (room.gameType === 'qiuqiu') {
+                nextMax = reqSlots === 2 || reqSlots === 4 || reqSlots === 6 ? reqSlots : 4;
+              } else if (room.gameType === 'cangkul') {
+                nextMax = Math.max(2, Math.min(8, Number.isFinite(reqSlots) ? reqSlots : 8));
+              }
+              if (nextMax < room.players.length) {
+                while (room.players.length > nextMax) {
+                  const botIdx = [...room.players].reverse().findIndex((p) => p.isBot);
+                  if (botIdx === -1) break;
+                  const realIdx = room.players.length - 1 - botIdx;
+                  room.players.splice(realIdx, 1);
+                }
+              }
+              room.maxPlayers = Math.max(room.players.length, nextMax);
+            }
+            if (
+              typeof msg.betAmount === 'number' &&
+              (room.gameType === 'gaple' || room.gameType === 'qiuqiu' || room.gameType === 'cangkul') &&
+              (POOL_BET_OPTIONS as readonly number[]).includes(msg.betAmount)
+            ) {
+              room.betAmount = msg.betAmount;
+            }
+            broadcastRoom(room);
+            broadcastLobbyList();
+            break;
+          }
+
           case 'room:leave': {
             removeClientFromRoom(conn);
             send(ws, { type: 'room:left' });
@@ -1606,6 +1835,7 @@ export function setupMultiplayerServer(server: http.Server) {
               username: `bot_${seat + 1}`,
               displayName: `Bot ${seat + 1}`,
               avatarColor: '#64748B',
+              avatarUrl: 'bot:arena',
               seatIndex: seat,
               micEnabled: false,
               isSpeaking: false,
@@ -1613,6 +1843,20 @@ export function setupMultiplayerServer(server: http.Server) {
             });
             broadcastRoom(room);
             broadcastLobbyList();
+            break;
+          }
+
+          case 'room:set_pawn_color': {
+            if (!conn.roomId) break;
+            const room = rooms.get(conn.roomId);
+            if (!room || room.gameType === 'pool' || room.gameType === 'chess') break;
+            const rawColor = typeof msg.color === 'string' ? msg.color.trim().toLowerCase() : '';
+            const validOpt = PAWN_COLOR_OPTIONS.find((c) => c.hex.toLowerCase() === rawColor);
+            if (!validOpt) break;
+            const player = room.players.find((p) => p.id === user.id);
+            if (!player) break;
+            player.pawnColor = validOpt.hex;
+            broadcastRoom(room);
             break;
           }
 
@@ -1688,6 +1932,30 @@ export function setupMultiplayerServer(server: http.Server) {
               applyMonopolyAction(room, player.seatIndex, action);
             } else if (room.gameType === 'snakes' && room.snakesState) {
               applySnakesAction(room, player.seatIndex, action);
+            } else if (room.gameType === 'gaple' && room.gapleState) {
+              if (applyGapleAction(room.gapleState, player.seatIndex, action)) {
+                if (room.gapleState.winnerSeat !== null) {
+                  handleTableMatchFinished(room, room.gapleState.winnerSeat);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              }
+            } else if (room.gameType === 'qiuqiu' && room.qiuqiuState) {
+              if (applyQiuQiuAction(room.qiuqiuState, player.seatIndex, action, room.players)) {
+                if (room.qiuqiuState.winnerSeat !== null) {
+                  handleTableMatchFinished(room, room.qiuqiuState.winnerSeat);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              }
+            } else if (room.gameType === 'cangkul' && room.cangkulState) {
+              if (applyCangkulAction(room.cangkulState, player.seatIndex, action)) {
+                if (room.cangkulState.winnerSeat !== null) {
+                  handleTableMatchFinished(room, room.cangkulState.winnerSeat);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              }
             }
             break;
           }
@@ -1700,9 +1968,11 @@ export function setupMultiplayerServer(server: http.Server) {
             if (!text) break;
             room.chatMessages.push({
               id: crypto.randomUUID(),
-              senderId: user.id,
-              senderName: user.display_name,
-              senderColor: user.avatar_color,
+              senderId: conn.user.id,
+              senderName: conn.user.display_name,
+              senderColor: conn.user.avatar_color,
+              senderAvatar: conn.user.avatar_url ?? null,
+              senderIsBot: false,
               text,
               isEmote: Boolean(msg.isEmote),
               timestamp: new Date().toISOString(),
@@ -1723,17 +1993,19 @@ export function setupMultiplayerServer(server: http.Server) {
             if (!emoji) break;
             const emote: EmoteEvent = {
               id: crypto.randomUUID(),
-              senderId: user.id,
-              senderName: user.display_name,
+              senderId: conn.user.id,
+              senderName: conn.user.display_name,
               emoji,
               label,
               timestamp: new Date().toISOString(),
             };
             room.chatMessages.push({
               id: crypto.randomUUID(),
-              senderId: user.id,
-              senderName: user.display_name,
-              senderColor: user.avatar_color,
+              senderId: conn.user.id,
+              senderName: conn.user.display_name,
+              senderColor: conn.user.avatar_color,
+              senderAvatar: conn.user.avatar_url ?? null,
+              senderIsBot: false,
               text: `${emoji} ${label}`.trim(),
               isEmote: true,
               timestamp: emote.timestamp,
@@ -1755,9 +2027,11 @@ export function setupMultiplayerServer(server: http.Server) {
             if (!text) break;
             const entry: ChatMessage = {
               id: crypto.randomUUID(),
-              senderId: user.id,
-              senderName: user.display_name,
-              senderColor: user.avatar_color,
+              senderId: conn.user.id,
+              senderName: conn.user.display_name,
+              senderColor: conn.user.avatar_color,
+              senderAvatar: conn.user.avatar_url ?? null,
+              senderIsBot: false,
               text,
               isEmote: Boolean(msg.isEmote),
               timestamp: new Date().toISOString(),
@@ -1806,6 +2080,7 @@ export function setupMultiplayerServer(server: http.Server) {
     ws.on('close', () => {
       removeClientFromRoom(conn);
       clients.delete(clientId);
+      notifyOwnersSync('player_disconnected');
     });
   });
 
@@ -1813,6 +2088,27 @@ export function setupMultiplayerServer(server: http.Server) {
     broadcastThemeUpdated: (settings: Record<string, string>) => {
       broadcastAll({ type: 'theme:updated', settings });
     },
+    syncUserProfile: (updated: PublicUser) => {
+      const conn = clients.get(updated.id);
+      if (conn) {
+        conn.user = updated;
+      }
+      for (const room of rooms.values()) {
+        let changed = false;
+        for (const p of room.players) {
+          if (p.id === updated.id) {
+            p.avatarUrl = updated.avatar_url ?? null;
+            p.displayName = updated.display_name;
+            changed = true;
+          }
+        }
+        if (changed) {
+          broadcastRoom(room);
+        }
+      }
+      notifyOwnersSync('profile_updated');
+    },
+    notifyOwnersSync,
     getLiveLobbyStats: () => ({
       activeRooms: rooms.size,
       onlinePlayers: clients.size,

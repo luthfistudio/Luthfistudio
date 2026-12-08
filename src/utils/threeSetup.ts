@@ -524,3 +524,182 @@ export function createDiceFaceTexture(
   tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
   return tex;
 }
+
+/** Tekstur gagang stik biliar realistis dengan tatah mata tombak, lilitan linen/kulit, dan cincin logam. */
+export function createPoolCueButtTexture(
+  renderer: THREE.WebGLRenderer,
+  cue: { buttHex: string; wrapHex: string; ringHex: string; stylePattern: string }
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  // Dasar kayu pernis / karbon
+  ctx.fillStyle = cue.buttHex;
+  ctx.fillRect(0, 0, 512, 128);
+
+  // Serat kayu / anyaman karbon di area gagang
+  if (cue.stylePattern === 'carbon') {
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for (let x = 0; x < 512; x += 8) {
+      for (let y = 0; y < 128; y += 8) {
+        if (((x + y) / 8) % 2 === 0) ctx.fillRect(x, y, 4, 4);
+      }
+    }
+  } else {
+    for (let y = 0; y < 128; y += 3) {
+      ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(170, y + 4, 340, y - 4, 512, y);
+      ctx.stroke();
+    }
+  }
+
+  // Area lilitan pegangan (Irish linen / kulit) di tengah gagang (x: 135..345)
+  ctx.fillStyle = cue.wrapHex;
+  ctx.fillRect(135, 0, 210, 128);
+  for (let x = 135; x < 345; x += 4) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 6, 128);
+    ctx.stroke();
+  }
+
+  // Mata tombak tatah (spliced points) di bagian depan (x: 345..490)
+  ctx.fillStyle = cue.ringHex;
+  if (cue.stylePattern === 'points' || cue.stylePattern === 'royal') {
+    for (let i = 0; i < 4; i++) {
+      const cy = 16 + i * 32;
+      ctx.beginPath();
+      ctx.moveTo(350, cy - 8);
+      ctx.lineTo(475, cy);
+      ctx.lineTo(350, cy + 8);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (cue.stylePattern === 'flame') {
+    for (let i = 0; i < 4; i++) {
+      const cy = 16 + i * 32;
+      ctx.beginPath();
+      ctx.moveTo(348, cy - 7);
+      ctx.quadraticCurveTo(415, cy - 12, 480, cy);
+      ctx.quadraticCurveTo(415, cy + 12, 348, cy + 7);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else {
+    for (const rx of [365, 395, 435, 470]) {
+      ctx.fillRect(rx, 0, 5, 128);
+    }
+  }
+
+  // Cincin dekoratif & bantalan ujung
+  ctx.fillStyle = cue.ringHex;
+  ctx.fillRect(36, 0, 8, 128);
+  ctx.fillRect(126, 0, 9, 128);
+  ctx.fillRect(345, 0, 8, 128);
+  ctx.fillRect(496, 0, 16, 128);
+
+  // Karet bumper di pangkal gagang
+  ctx.fillStyle = '#09090b';
+  ctx.fillRect(0, 0, 26, 128);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+
+/** Tekstur lantai lounge gelap bermotif ornamen klasik di sekitar meja biliar. */
+export function createPoolFloorDamaskTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#090b10';
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Motif ubin ornamen halus emas redup seperti karpet ruang biliar mewah
+  ctx.strokeStyle = 'rgba(217, 168, 78, 0.08)';
+  ctx.lineWidth = 2;
+  for (let gx = 0; gx < 512; gx += 128) {
+    for (let gy = 0; gy < 512; gy += 128) {
+      const cx = gx + 64;
+      const cy = gy + 64;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 42, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 54);
+      ctx.lineTo(cx + 54, cy);
+      ctx.lineTo(cx, cy + 54);
+      ctx.lineTo(cx - 54, cy);
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(217, 168, 78, 0.05)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 6);
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+
+/** Tekstur sisik kulit ular realistis untuk ular 3D hidup di papan Ular Tangga. */
+export function createSnakeSkinTexture(
+  renderer: THREE.WebGLRenderer,
+  primaryHex: string,
+  stripeHex: string
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = primaryHex;
+  ctx.fillRect(0, 0, 256, 128);
+
+  // Belang & pola berlian sisik ular
+  ctx.fillStyle = stripeHex;
+  for (let x = 0; x < 256; x += 28) {
+    ctx.beginPath();
+    ctx.ellipse(x + 14, 64, 9, 44, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Tekstur sisik heksagonal tipis
+  ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+  ctx.lineWidth = 1.2;
+  for (let y = 0; y < 128; y += 12) {
+    const offset = (y / 12) % 2 === 0 ? 0 : 8;
+    for (let x = -8; x < 264; x += 16) {
+      ctx.beginPath();
+      ctx.arc(x + offset, y, 6, 0, Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 1);
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return tex;
+}
+

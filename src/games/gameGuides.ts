@@ -60,6 +60,36 @@ export const GAME_GUIDES: Record<GameType, GameGuideSpec> = {
       'Dapat angka 6 memberi bonus lempar lagi; pemain pertama di petak 100 menang!',
     ],
   },
+  gaple: {
+    title: 'Cara Main Gaple Domino (2 / 4 Pemain)',
+    rules: [
+      'Pemegang batu [6|6] atau balak tertinggi menurunkan batu pertama.',
+      'Cocokkan angka ujung kiri atau ujung kanan rantai dengan batu di tangan Anda.',
+      'Jika batu cocok di kedua sisi, pilih tombol Pasang ke Kiri atau Pasang ke Kanan.',
+      'Mode 2 Pemain memiliki tumpukan ambil batu; mode 4 Pemain langsung Lewat jika buntu.',
+      'Pemain pertama yang menghabiskan batu menang (Gaple), atau total titik terkecil saat macet!',
+    ],
+  },
+  qiuqiu: {
+    title: 'Cara Main Domino Qiu Qiu (99)',
+    rules: [
+      'Setiap pemain mendapat 3 kartu awal, lalu menentukan Cek, Ikut, Naik, All-In, atau Fold.',
+      'Setelah taruhan tahap 1 selesai, kartu ke-4 dibagikan lalu lanjut taruhan tahap 2.',
+      'Empat kartu dibagi otomatis menjadi 2 pasang terbaik (nilai diambil digit satuan, maks 9).',
+      'Kombinasi spesial tertinggi: Enam Dewa > Balak > Murni Besar > Murni Kecil > QiuQiu (9·9).',
+      'Pertandingan berlangsung hingga 5 ronde; pemilik koin terbanyak keluar sebagai Juara!',
+    ],
+  },
+  cangkul: {
+    title: 'Cara Main Kartu Remi Cangkul (Hingga 8 Pemain)',
+    rules: [
+      'Pemain pembuka bebas melempar kartu jenis apa saja (♠ Sekop, ♥ Hati, ♦ Wajik, ♣ Keriting).',
+      'Pemain berikutnya wajib menurunkan kartu dengan jenis gambar yang sama.',
+      'Jika tidak punya jenis wajib, tekan Cangkul Kartu sampai mendapat jenis yang cocok.',
+      'Kartu dengan angka tertinggi pada putaran tersebut menang dan membuka putaran baru.',
+      'Pemain pertama yang menghabiskan seluruh kartu di tangan menang!',
+    ],
+  },
 };
 
 /**

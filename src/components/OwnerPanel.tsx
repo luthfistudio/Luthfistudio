@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, Palette, RefreshCw, Search, Shield, Users } from 'lucide-react';
-import { PublicUserInfo, ThemePreset } from '../../shared/gameTypes';
+import { PublicUserInfo, RoomSummary, ThemePreset } from '../../shared/gameTypes';
+import { PlayerAvatar } from './PlayerAvatar';
 
 interface LoginLogEntry {
   id: number;
@@ -28,6 +29,8 @@ interface OwnerPanelProps {
   currentSettings: Record<string, string>;
   callbacks: { instagram: string; tiktok: string };
   providers: { instagramOAuth: boolean; tiktokOAuth: boolean; whatsappCloudApi: boolean };
+  syncSignal?: number;
+  liveRooms?: RoomSummary[];
   onSettingsSaved: (settings: Record<string, string>) => void;
   onBackToLobby: () => void;
 }
@@ -74,6 +77,8 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
   currentSettings,
   callbacks,
   providers,
+  syncSignal = 0,
+  liveRooms = [],
   onSettingsSaved,
   onBackToLobby,
 }) => {
@@ -81,6 +86,7 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
   const [logs, setLogs] = useState<LoginLogEntry[]>([]);
   const [stats, setStats] = useState<OwnerStats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedTheme, setSelectedTheme] = useState<ThemePreset>(
@@ -95,35 +101,63 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
   const [providerFilter, setProviderFilter] = useState<string>('all');
   const [activeTab, setActiveTab] = useState<'database' | 'theme' | 'logs'>('database');
 
-  const fetchOwnerData = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-      if (authToken) headers.Authorization = `Bearer ${authToken}`;
-      const [uRes, lRes, sRes] = await Promise.all([
-        fetch('/api/owner/users', { credentials: 'include', headers }),
-        fetch('/api/owner/login-logs', { credentials: 'include', headers }),
-        fetch('/api/owner/stats', { credentials: 'include', headers }),
-      ]);
-      if (!uRes.ok || !lRes.ok || !sRes.ok) {
-        setError('Gagal memuat database Owner. Pastikan Anda masuk sebagai Owner.');
-        return;
-      }
-      const [uJson, lJson, sJson] = await Promise.all([uRes.json(), lRes.json(), sRes.json()]);
-      setUsers(uJson.users || []);
-      setLogs(lJson.logs || []);
-      setStats(sJson);
-    } catch {
-      setError('Kesalahan jaringan saat mengambil data Owner.');
-    } finally {
-      setLoading(false);
+  // Sinkronkan form tema ketika pengaturan berubah dari sesi lain
+  useEffect(() => {
+    if (currentSettings.ui_theme) {
+      setSelectedTheme(currentSettings.ui_theme as ThemePreset);
     }
-  };
+    if (currentSettings.site_title !== undefined) {
+      setSiteTitle(currentSettings.site_title);
+    }
+    if (currentSettings.announcement !== undefined) {
+      setAnnouncement(currentSettings.announcement);
+    }
+  }, [currentSettings]);
+
+  const fetchOwnerData = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      setError(null);
+      try {
+        const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const [uRes, lRes, sRes] = await Promise.all([
+          fetch('/api/owner/users', { credentials: 'include', headers }),
+          fetch('/api/owner/login-logs', { credentials: 'include', headers }),
+          fetch('/api/owner/stats', { credentials: 'include', headers }),
+        ]);
+        if (!uRes.ok || !lRes.ok || !sRes.ok) {
+          setError('Gagal memuat database Owner Studio. Pastikan Anda masuk sebagai Owner.');
+          return;
+        }
+        const [uJson, lJson, sJson] = await Promise.all([uRes.json(), lRes.json(), sRes.json()]);
+        setUsers(uJson.users || []);
+        setLogs(lJson.logs || []);
+        setStats(sJson);
+        setLastSyncedAt(
+          new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+      } catch {
+        setError('Kesalahan jaringan saat menyinkronkan data Owner Studio.');
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [authToken]
+  );
 
   useEffect(() => {
-    fetchOwnerData();
-  }, [authToken]);
+    fetchOwnerData(false);
+  }, [fetchOwnerData]);
+
+  // Sinkronisasi otomatis real-time saat ada pemain masuk/keluar/main atau perubahan studio
+  useEffect(() => {
+    if (syncSignal <= 0) return;
+    const tid = window.setTimeout(() => {
+      fetchOwnerData(true);
+    }, 280);
+    return () => window.clearTimeout(tid);
+  }, [syncSignal, fetchOwnerData]);
 
   const filteredUsers = useMemo(() => {
     return users.filter((u) => {
@@ -202,19 +236,24 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
         <div>
           <div className="flex items-center gap-2 text-xs text-[var(--accent)] font-semibold">
             <Shield className="h-4 w-4" />
-            <span>Pengaturan & Database Owner</span>
+            <span>Owner Studio · Sinkron Otomatis</span>
+            {lastSyncedAt && (
+              <span className="text-[11px] font-mono-num text-emerald-400">
+                • Tersinkron {lastSyncedAt}
+              </span>
+            )}
           </div>
           <h1 className="font-display mt-1 text-2xl sm:text-3xl font-bold tracking-tight">
-            Database Login & Pengaturan UI
+            Studio Owner, Database & Pengaturan UI
           </h1>
         </div>
         <div className="flex items-center gap-2.5">
           <button
-            onClick={fetchOwnerData}
+            onClick={() => fetchOwnerData(false)}
             className="ios-tap flex min-h-[40px] items-center gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-semibold hover:bg-[var(--bg-elevated)] transition-colors whitespace-nowrap"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Muat Ulang
+            Sinkronkan
           </button>
           <button
             onClick={onBackToLobby}
@@ -247,7 +286,9 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
         </div>
         <div className="surface-card rounded-[18px] p-4 sm:p-5">
           <div className="text-xs text-[var(--text-secondary)]">Meja Aktif</div>
-          <div className="font-mono-num mt-1.5 text-2xl sm:text-3xl font-bold">{stats?.activeRooms ?? 0}</div>
+          <div className="font-mono-num mt-1.5 text-2xl sm:text-3xl font-bold">
+            {liveRooms.length > 0 ? liveRooms.length : (stats?.activeRooms ?? 0)}
+          </div>
         </div>
       </div>
 
@@ -352,12 +393,12 @@ export const OwnerPanel: React.FC<OwnerPanelProps> = ({
                     <tr key={u.id} className="hover:bg-[var(--bg-elevated)]/50">
                       <td className="py-3 pr-4 font-medium">
                         <div className="flex items-center gap-2.5">
-                          <span
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold text-black shrink-0"
-                            style={{ backgroundColor: u.avatar_color }}
-                          >
-                            {u.display_name.slice(0, 1).toUpperCase()}
-                          </span>
+                          <PlayerAvatar
+                            displayName={u.display_name}
+                            avatarColor={u.avatar_color}
+                            avatarUrl={u.avatar_url}
+                            size="sm"
+                          />
                           <span className="truncate max-w-[160px]">{u.display_name}</span>
                         </div>
                       </td>

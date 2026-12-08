@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Dices } from 'lucide-react';
 import * as THREE from 'three';
-import { GraphicsQuality, SnakesState } from '../../shared/gameTypes';
+import { GraphicsQuality, RoomPlayer, SnakesState } from '../../shared/gameTypes';
 import { GameOverlayChrome } from '../components/GameOverlayChrome';
+import { PlayerAvatar } from '../components/PlayerAvatar';
 import { lockTopDownCamera } from '../utils/cameraFit';
 import { playChime, playDiceRattle, playWoodTap } from '../utils/soundFx';
 import {
   createDiceFaceTexture,
+  createSnakeSkinTexture,
   createStudioScene,
   createWoodTexture,
   StudioRig,
@@ -14,6 +16,7 @@ import {
 
 interface SnakesLadders3DGameProps {
   snakesState: SnakesState;
+  players?: RoomPlayer[];
   mySeat: number | null;
   graphicsQuality: GraphicsQuality;
   easyMode: boolean;
@@ -27,8 +30,19 @@ const HALF = BOARD_SIZE / 2;
 const BOARD_Y = 0.08;
 
 const SEAT_COLORS = [0xef4444, 0x22c55e, 0xf59e0b, 0x3b82f6];
+const SEAT_HEX = ['#ef4444', '#22c55e', '#f59e0b', '#3b82f6'];
 const SEAT_NAMES = ['Merah', 'Hijau', 'Kuning', 'Biru'];
-const SNAKE_PALETTES = [0x10b981, 0xe11d48, 0x6366f1, 0xf97316, 0x0ea5e9, 0xa855f7, 0xd946ef, 0x84cc16];
+const SEAT_PAWN_LABELS = ['👑 Mahkota', '💎 Kristal', '🛡️ Perisai', '🚀 Menara'];
+const SNAKE_SKIN_PALETTES: Array<[string, string]> = [
+  ['#15803d', '#86efac'],
+  ['#be123c', '#fda4af'],
+  ['#4338ca', '#a5b4fc'],
+  ['#c2410c', '#fdba74'],
+  ['#0369a1', '#7dd3fc'],
+  ['#7e22ce', '#d8b4fe'],
+  ['#a21caf', '#f0abfc'],
+  ['#4d7c0f', '#bef264'],
+];
 
 /** Mengubah nomor petak Ular Tangga (1..100) menjadi koordinat 3D dunia (x, z) zig-zag. */
 function tileToXZ(tile: number): [number, number] {
@@ -95,8 +109,128 @@ function createSnakesBoardTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTe
   return tex;
 }
 
+/**
+ * Membuat pion 3D Ular Tangga dengan bentuk berbeda per kursi
+ * serta pedestal KITA (Hijau Zamrud) vs MUSUH (Merah) yang sangat mudah dibedakan.
+ */
+function createSnakesPawnGroup(seat: number): {
+  group: THREE.Group;
+  bodyMat: THREE.MeshPhysicalMaterial;
+  pedMat: THREE.MeshBasicMaterial;
+  dispose: () => void;
+} {
+  const group = new THREE.Group();
+  const geos: THREE.BufferGeometry[] = [];
+  const mats: THREE.Material[] = [];
+
+  const bodyMat = new THREE.MeshPhysicalMaterial({
+    color: SEAT_COLORS[seat % 4],
+    roughness: 0.18,
+    clearcoat: 0.78,
+    clearcoatRoughness: 0.12,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: 0xfef3c7,
+    metalness: 0.55,
+    roughness: 0.25,
+  });
+  const pedMat = new THREE.MeshBasicMaterial({
+    color: SEAT_COLORS[seat % 4],
+    side: THREE.DoubleSide,
+  });
+  mats.push(bodyMat, trimMat, pedMat);
+
+  const pedGeo = new THREE.RingGeometry(0.056, 0.078, 24);
+  const discGeo = new THREE.CylinderGeometry(0.054, 0.058, 0.016, 22);
+  geos.push(pedGeo, discGeo);
+
+  const ped = new THREE.Mesh(pedGeo, pedMat);
+  ped.rotation.x = -Math.PI / 2;
+  ped.position.y = 0.003;
+
+  const disc = new THREE.Mesh(discGeo, bodyMat);
+  disc.position.y = 0.009;
+  disc.castShadow = true;
+  group.add(ped, disc);
+
+  if (seat === 0) {
+    // Kursi 0: Mahkota Raja
+    const bodyGeo = new THREE.CylinderGeometry(0.036, 0.044, 0.085, 20);
+    const tipGeo = new THREE.ConeGeometry(0.015, 0.04, 8);
+    const orbGeo = new THREE.SphereGeometry(0.016, 10, 10);
+    geos.push(bodyGeo, tipGeo, orbGeo);
+
+    const body = new THREE.Mesh(bodyGeo, bodyMat);
+    body.position.y = 0.06;
+    body.castShadow = true;
+    group.add(body);
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      const tip = new THREE.Mesh(tipGeo, trimMat);
+      tip.position.set(Math.cos(a) * 0.025, 0.116, Math.sin(a) * 0.025);
+      group.add(tip);
+    }
+    const orb = new THREE.Mesh(orbGeo, trimMat);
+    orb.position.y = 0.125;
+    group.add(orb);
+  } else if (seat === 1) {
+    // Kursi 1: Kristal Berlian
+    const spireGeo = new THREE.CylinderGeometry(0.022, 0.042, 0.075, 6);
+    const gemGeo = new THREE.OctahedronGeometry(0.036, 0);
+    geos.push(spireGeo, gemGeo);
+
+    const spire = new THREE.Mesh(spireGeo, bodyMat);
+    spire.position.y = 0.054;
+    spire.castShadow = true;
+
+    const gem = new THREE.Mesh(gemGeo, trimMat);
+    gem.position.y = 0.125;
+    gem.castShadow = true;
+    group.add(spire, gem);
+  } else if (seat === 2) {
+    // Kursi 2: Perisai Bintang
+    const colGeo = new THREE.BoxGeometry(0.06, 0.095, 0.032);
+    const capGeo = new THREE.SphereGeometry(0.028, 12, 10);
+    geos.push(colGeo, capGeo);
+
+    const col = new THREE.Mesh(colGeo, bodyMat);
+    col.position.y = 0.064;
+    col.castShadow = true;
+
+    const cap = new THREE.Mesh(capGeo, trimMat);
+    cap.position.y = 0.125;
+    group.add(col, cap);
+  } else {
+    // Kursi 3: Menara Roket
+    const towerGeo = new THREE.CylinderGeometry(0.03, 0.042, 0.082, 16);
+    const coneGeo = new THREE.ConeGeometry(0.036, 0.06, 16);
+    geos.push(towerGeo, coneGeo);
+
+    const tower = new THREE.Mesh(towerGeo, bodyMat);
+    tower.position.y = 0.058;
+    tower.castShadow = true;
+
+    const cone = new THREE.Mesh(coneGeo, trimMat);
+    cone.position.y = 0.126;
+    cone.castShadow = true;
+    group.add(tower, cone);
+  }
+
+  return {
+    group,
+    bodyMat,
+    pedMat,
+    dispose: () => {
+      geos.forEach((g) => g.dispose());
+      mats.forEach((m) => m.dispose());
+    },
+  };
+}
+
 export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
   snakesState,
+  players = [],
   mySeat,
   graphicsQuality,
   easyMode,
@@ -107,7 +241,17 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
   const rigRef = useRef<StudioRig | null>(null);
   const stateRef = useRef<SnakesState>(snakesState);
   const diceSpinRef = useRef(0);
+  const syncPedestalsRef = useRef<(seat: number | null) => void>(() => {});
+  const syncPawnColorsRef = useRef<(plist: RoomPlayer[]) => void>(() => {});
   const [eventBanner, setEventBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    syncPedestalsRef.current(mySeat);
+  }, [mySeat]);
+
+  useEffect(() => {
+    syncPawnColorsRef.current(players);
+  }, [players]);
 
   useEffect(() => {
     if (!hintSignal) return;
@@ -181,9 +325,18 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
     const disposableGeos: THREE.BufferGeometry[] = [];
     const disposableMats: THREE.Material[] = [];
 
-    // Bingkai kayu mahoni meja permainan + trim sudut emas
-    const woodTex = createWoodTexture(renderer, '#3d1f0e', '#1e0d05');
-    const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.4, metalness: 0.06 });
+    // Alas lantai hutan & bingkai kayu mahoni meja permainan
+    const groundGeo = new THREE.PlaneGeometry(16, 16);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x09130f, roughness: 0.9, metalness: 0.04 });
+    disposableGeos.push(groundGeo);
+    disposableMats.push(groundMat);
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    const woodTex = createWoodTexture(renderer, '#4a2410', '#1e0d05');
+    const woodMat = new THREE.MeshPhysicalMaterial({ map: woodTex, roughness: 0.34, clearcoat: 0.5 });
     disposableMats.push(woodMat);
     const frameGeo = new THREE.BoxGeometry(BOARD_SIZE + 0.24, 0.08, BOARD_SIZE + 0.28);
     disposableGeos.push(frameGeo);
@@ -192,6 +345,43 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
     baseFrame.receiveShadow = true;
     baseFrame.castShadow = true;
     scene.add(baseFrame);
+
+    // Dekorasi Batu & Semak Rimba 3D di 4 Sudut Papan + Mahkota Juara di Petak 100
+    const leafMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.65 });
+    const leafLightMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.6 });
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
+    const bushGeo = new THREE.DodecahedronGeometry(0.056, 1);
+    const stoneGeo = new THREE.DodecahedronGeometry(0.042, 0);
+    disposableGeos.push(bushGeo, stoneGeo);
+    disposableMats.push(leafMat, leafLightMat, stoneMat);
+
+    const cPos = HALF + 0.06;
+    for (const [bx, bz] of [[-cPos, -cPos], [cPos, -cPos], [-cPos, cPos], [cPos, cPos]]) {
+      const b1 = new THREE.Mesh(bushGeo, leafMat);
+      b1.position.set(bx, BOARD_Y + 0.028, bz);
+      b1.castShadow = true;
+      const b2 = new THREE.Mesh(bushGeo, leafLightMat);
+      b2.scale.setScalar(0.72);
+      b2.position.set(bx * 0.94, BOARD_Y + 0.045, bz * 0.95);
+      const stn = new THREE.Mesh(stoneGeo, stoneMat);
+      stn.position.set(bx * 0.91, BOARD_Y + 0.02, bz * 0.99);
+      scene.add(b1, b2, stn);
+    }
+
+    const [winX, winZ] = tileToXZ(100);
+    const crownStarGeo = new THREE.OctahedronGeometry(0.045, 0);
+    const crownStarMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.8,
+      metalness: 0.85,
+      roughness: 0.18,
+    });
+    disposableGeos.push(crownStarGeo);
+    disposableMats.push(crownStarMat);
+    const trophy100 = new THREE.Mesh(crownStarGeo, crownStarMat);
+    trophy100.position.set(winX + 0.045, BOARD_Y + 0.075, winZ - 0.045);
+    scene.add(trophy100);
 
     const boardTex = createSnakesBoardTexture(renderer);
     const boardMat = new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.56 });
@@ -203,23 +393,24 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
     boardTop.receiveShadow = true;
     scene.add(boardTop);
 
-    // Bangun Tangga 3D realistis dari data server
-    const ladderMat = new THREE.MeshStandardMaterial({ color: 0xd99b43, roughness: 0.34, metalness: 0.1 });
-    disposableMats.push(ladderMat);
+    // Bangun Tangga Bambu 3D realistis lengkap dengan ikatan tali
+    const ladderMat = new THREE.MeshPhysicalMaterial({ color: 0xd99b43, roughness: 0.28, clearcoat: 0.4 });
+    const ropeMat = new THREE.MeshStandardMaterial({ color: 0x5c3415, roughness: 0.85 });
+    disposableMats.push(ladderMat, ropeMat);
     const upVec = new THREE.Vector3(0, 1, 0);
 
     for (const ld of snakesState.ladders) {
       const [fx, fz] = tileToXZ(ld.from);
       const [tx, tz] = tileToXZ(ld.to);
-      const p1 = new THREE.Vector3(fx, BOARD_Y + 0.024, fz);
-      const p2 = new THREE.Vector3(tx, BOARD_Y + 0.024, tz);
+      const p1 = new THREE.Vector3(fx, BOARD_Y + 0.026, fz);
+      const p2 = new THREE.Vector3(tx, BOARD_Y + 0.026, tz);
       const delta = p2.clone().sub(p1);
       const len = delta.length();
       const dirN = delta.clone().normalize();
       const perp = new THREE.Vector3(-dirN.z, 0, dirN.x).normalize();
       const mid = p1.clone().addScaledVector(delta, 0.5);
 
-      const railGeo = new THREE.CylinderGeometry(0.011, 0.011, len, 10);
+      const railGeo = new THREE.CylinderGeometry(0.012, 0.012, len, 10);
       disposableGeos.push(railGeo);
       const railQuat = new THREE.Quaternion().setFromUnitVectors(upVec, dirN);
 
@@ -231,32 +422,52 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
         scene.add(rail);
       }
 
-      const rungCount = Math.max(4, Math.floor(len / 0.12));
-      const rungGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.105, 8);
-      disposableGeos.push(rungGeo);
+      const rungCount = Math.max(4, Math.floor(len / 0.11));
+      const rungGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.106, 8);
+      const knotGeo = new THREE.SphereGeometry(0.014, 8, 8);
+      disposableGeos.push(rungGeo, knotGeo);
       const rungQuat = new THREE.Quaternion().setFromUnitVectors(upVec, perp);
 
       for (let i = 1; i < rungCount; i++) {
         const t = i / rungCount;
+        const centerPt = p1.clone().lerp(p2, t);
         const rung = new THREE.Mesh(rungGeo, ladderMat);
-        rung.position.copy(p1).lerp(p2, t);
+        rung.position.copy(centerPt);
         rung.quaternion.copy(rungQuat);
         rung.castShadow = true;
         scene.add(rung);
+
+        for (const side of [-0.048, 0.048]) {
+          const knot = new THREE.Mesh(knotGeo, ropeMat);
+          knot.position.copy(centerPt).addScaledVector(perp, side);
+          scene.add(knot);
+        }
       }
     }
 
-    // Bangun Ular 3D bergelombang dengan TubeGeometry & kepala bermata
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x090d16 });
-    const headGeo = new THREE.SphereGeometry(0.032, 14, 10);
-    const eyeGeo = new THREE.SphereGeometry(0.007, 8, 8);
-    disposableMats.push(eyeMat);
-    disposableGeos.push(headGeo, eyeGeo);
+    // Bangun Ular 3D Hidup dengan tekstur kulit bersisik, kepala viper bermata emas & lidah bercabang bergerak
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    const pupilMat = new THREE.MeshBasicMaterial({ color: 0x090d16 });
+    const tongueMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const headGeo = new THREE.SphereGeometry(0.033, 16, 12);
+    const eyeGeo = new THREE.SphereGeometry(0.0078, 8, 8);
+    const pupilGeo = new THREE.SphereGeometry(0.0044, 8, 8);
+    const tongueGeo = new THREE.BoxGeometry(0.005, 0.0025, 0.03);
+    disposableMats.push(eyeMat, pupilMat, tongueMat);
+    disposableGeos.push(headGeo, eyeGeo, pupilGeo, tongueGeo);
+
+    const livingSnakes: Array<{
+      headGroup: THREE.Group;
+      tongue: THREE.Mesh;
+      basePos: THREE.Vector3;
+      baseYaw: number;
+      phase: number;
+    }> = [];
 
     snakesState.snakes.forEach((sn, idx) => {
       const [fx, fz] = tileToXZ(sn.from);
       const [tx, tz] = tileToXZ(sn.to);
-      const pStart = new THREE.Vector3(fx, BOARD_Y + 0.025, fz);
+      const pStart = new THREE.Vector3(fx, BOARD_Y + 0.028, fz);
       const pEnd = new THREE.Vector3(tx, BOARD_Y + 0.018, tz);
       const delta = pEnd.clone().sub(pStart);
       const perp = new THREE.Vector3(-delta.z, 0, delta.x).normalize();
@@ -273,14 +484,16 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
         pts.push(pt);
       }
 
+      const [primaryHex, stripeHex] = SNAKE_SKIN_PALETTES[idx % SNAKE_SKIN_PALETTES.length];
+      const skinTex = createSnakeSkinTexture(renderer, primaryHex, stripeHex);
       const curve = new THREE.CatmullRomCurve3(pts);
-      const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.02, 10, false);
+      const tubeGeo = new THREE.TubeGeometry(curve, 36, 0.022, 12, false);
       const snakeMat = new THREE.MeshPhysicalMaterial({
-        color: SNAKE_PALETTES[idx % SNAKE_PALETTES.length],
-        roughness: 0.24,
-        metalness: 0.1,
-        clearcoat: 0.65,
-        clearcoatRoughness: 0.16,
+        map: skinTex,
+        roughness: 0.22,
+        metalness: 0.08,
+        clearcoat: 0.72,
+        clearcoatRoughness: 0.14,
       });
       disposableGeos.push(tubeGeo);
       disposableMats.push(snakeMat);
@@ -290,63 +503,79 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
       body.receiveShadow = true;
       scene.add(body);
 
+      // Kepala Ular Hidup di titik pangkal ular
+      const headGroup = new THREE.Group();
+      const yaw = Math.atan2(pEnd.x - pStart.x, pEnd.z - pStart.z) + Math.PI;
+      headGroup.position.set(pStart.x, BOARD_Y + 0.036, pStart.z);
+      headGroup.rotation.y = yaw;
+
       const head = new THREE.Mesh(headGeo, snakeMat);
-      head.scale.set(1.15, 0.72, 1.25);
-      head.position.copy(pStart);
-      head.position.y = BOARD_Y + 0.032;
+      head.scale.set(1.12, 0.72, 1.38);
       head.castShadow = true;
-      scene.add(head);
+      headGroup.add(head);
 
       const eyeL = new THREE.Mesh(eyeGeo, eyeMat);
       const eyeR = new THREE.Mesh(eyeGeo, eyeMat);
-      eyeL.position.set(pStart.x - 0.014, BOARD_Y + 0.052, pStart.z - 0.008);
-      eyeR.position.set(pStart.x + 0.014, BOARD_Y + 0.052, pStart.z - 0.008);
-      scene.add(eyeL, eyeR);
+      eyeL.position.set(-0.017, 0.016, 0.016);
+      eyeR.position.set(0.017, 0.016, 0.016);
+
+      const pupL = new THREE.Mesh(pupilGeo, pupilMat);
+      const pupR = new THREE.Mesh(pupilGeo, pupilMat);
+      pupL.position.set(-0.018, 0.018, 0.021);
+      pupR.position.set(0.018, 0.018, 0.021);
+
+      const tongue = new THREE.Mesh(tongueGeo, tongueMat);
+      tongue.position.set(0, -0.002, 0.044);
+
+      headGroup.add(eyeL, eyeR, pupL, pupR, tongue);
+      scene.add(headGroup);
+
+      livingSnakes.push({
+        headGroup,
+        tongue,
+        basePos: headGroup.position.clone(),
+        baseYaw: yaw,
+        phase: idx * 1.15,
+      });
     });
 
-    // Pion 3D pemain dengan LatheGeometry mengilap
-    const pawnGeo = new THREE.LatheGeometry(
-      [
-        new THREE.Vector2(0, 0),
-        new THREE.Vector2(0.048, 0),
-        new THREE.Vector2(0.048, 0.016),
-        new THREE.Vector2(0.022, 0.085),
-        new THREE.Vector2(0.034, 0.115),
-        new THREE.Vector2(0.02, 0.14),
-        new THREE.Vector2(0, 0.148),
-      ],
-      22
-    );
-    disposableGeos.push(pawnGeo);
-
-    const activeRingGeo = new THREE.RingGeometry(0.052, 0.07, 24);
+    const activeRingGeo = new THREE.RingGeometry(0.08, 0.102, 24);
     const activeRingMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide });
     disposableGeos.push(activeRingGeo);
     disposableMats.push(activeRingMat);
 
-    const pawnMeshes = new Map<number, THREE.Mesh>();
+    const pawnControllers = new Map<number, ReturnType<typeof createSnakesPawnGroup>>();
     for (let s = 0; s < 4; s++) {
-      const pMat = new THREE.MeshPhysicalMaterial({
-        color: SEAT_COLORS[s],
-        roughness: 0.2,
-        clearcoat: 0.7,
-        clearcoatRoughness: 0.14,
-      });
-      disposableMats.push(pMat);
-      const pawn = new THREE.Mesh(pawnGeo, pMat);
+      const pc = createSnakesPawnGroup(s);
       const [sx, sz] = tileToXZ(snakesState.positions[s] ?? 1);
-      const ox = s % 2 === 0 ? -0.045 : 0.045;
-      const oz = s < 2 ? -0.045 : 0.045;
-      pawn.position.set(sx + ox, BOARD_Y + 0.012, sz + oz);
-      pawn.castShadow = true;
-      pawn.visible = snakesState.activeSeats.includes(s);
-      scene.add(pawn);
-      pawnMeshes.set(s, pawn);
+      const ox = s % 2 === 0 ? -0.048 : 0.048;
+      const oz = s < 2 ? -0.048 : 0.048;
+      pc.group.position.set(sx + ox, BOARD_Y + 0.012, sz + oz);
+      pc.group.visible = snakesState.activeSeats.includes(s);
+      scene.add(pc.group);
+      pawnControllers.set(s, pc);
     }
+
+    const syncPedestals = (localSeat: number | null) => {
+      for (const [s, pc] of pawnControllers.entries()) {
+        if (localSeat === null) pc.pedMat.color.setHex(SEAT_COLORS[s]);
+        else pc.pedMat.color.setHex(s === localSeat ? 0x10b981 : 0xef4444);
+      }
+    };
+    const syncPawnColors = (plist: RoomPlayer[]) => {
+      for (const [s, pc] of pawnControllers.entries()) {
+        const rp = plist.find((pl) => pl.seatIndex === s);
+        pc.bodyMat.color.set(rp?.pawnColor || SEAT_HEX[s % 4]);
+      }
+    };
+    syncPedestals(mySeat);
+    syncPawnColors(players);
+    syncPedestalsRef.current = syncPedestals;
+    syncPawnColorsRef.current = syncPawnColors;
 
     const activeRing = new THREE.Mesh(activeRingGeo, activeRingMat);
     activeRing.rotation.x = -Math.PI / 2;
-    activeRing.position.y = BOARD_Y + 0.018;
+    activeRing.position.y = BOARD_Y + 0.019;
     scene.add(activeRing);
 
     // Dadu 3D di pinggir bawah bingkai kayu agar tidak menutupi angka petak
@@ -418,18 +647,31 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
       pawnVisuals.set(s, { curTile: initTile, knownTarget: initTile, queue: [], active: null });
     }
 
+    let elapsed = 0;
     const tick = () => {
       if (disposed) return;
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const dt = Math.min(clock.getDelta(), 0.033);
+      elapsed += dt;
       const st = stateRef.current;
 
-      for (const [seat, pawn] of pawnMeshes.entries()) {
+      // Gerakan hidup halus: ular menjulurkan lidah & bergoyang ringan, piala 100 berputar
+      trophy100.rotation.y = elapsed * 1.3;
+      trophy100.position.y = BOARD_Y + 0.075 + Math.sin(elapsed * 2.4) * 0.008;
+      for (const snk of livingSnakes) {
+        snk.headGroup.rotation.y = snk.baseYaw + Math.sin(elapsed * 2.1 + snk.phase) * 0.14;
+        snk.headGroup.position.y = snk.basePos.y + Math.sin(elapsed * 3.0 + snk.phase) * 0.0035;
+        const flick = Math.max(0.25, Math.sin(elapsed * 4.5 + snk.phase * 2));
+        snk.tongue.scale.z = flick;
+      }
+
+      for (const [seat, pc] of pawnControllers.entries()) {
+        const pawn = pc.group;
         const active = st.activeSeats.includes(seat);
         pawn.visible = active;
         if (!active) continue;
         const tile = st.positions[seat] ?? 1;
-        const ox = seat % 2 === 0 ? -0.045 : 0.045;
-        const oz = seat < 2 ? -0.045 : 0.045;
+        const ox = seat % 2 === 0 ? -0.048 : 0.048;
+        const oz = seat < 2 ? -0.048 : 0.048;
         const vis = pawnVisuals.get(seat)!;
 
         if (tile !== vis.knownTarget) {
@@ -440,42 +682,51 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
           const triggerTile = matchingLadder?.from ?? matchingSnake?.from ?? tile;
 
           for (let step = startTile; step < triggerTile; step++) {
-            vis.queue.push({ from: step, to: step + 1, dur: 0.18, isSlide: false });
+            vis.queue.push({ from: step, to: step + 1, dur: 0.11, isSlide: false });
           }
           if (triggerTile !== tile) {
-            vis.queue.push({ from: triggerTile, to: tile, dur: 0.72, isSlide: true });
+            vis.queue.push({ from: triggerTile, to: tile, dur: 0.56, isSlide: true });
           }
         }
 
-        if (!vis.active && vis.queue.length > 0) {
-          vis.active = { ...vis.queue.shift()!, progress: 0 };
+        let remDt = dt;
+        while (remDt > 0) {
+          if (!vis.active) {
+            if (vis.queue.length === 0) break;
+            vis.active = { ...vis.queue.shift()!, progress: 0 };
+          }
+          const timeLeft = (1 - vis.active.progress) * vis.active.dur;
+          if (remDt >= timeLeft) {
+            remDt -= timeLeft;
+            vis.curTile = vis.active.to;
+            vis.active = null;
+          } else {
+            vis.active.progress += remDt / vis.active.dur;
+            remDt = 0;
+          }
         }
 
         if (vis.active) {
-          vis.active.progress = Math.min(1, vis.active.progress + dt / vis.active.dur);
           const t = vis.active.progress;
-          const ease = vis.active.isSlide ? (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2) : t;
+          const ease = vis.active.isSlide
+            ? (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2)
+            : 0.5 - 0.5 * Math.cos(t * Math.PI);
           const [fx, fz] = tileToXZ(vis.active.from);
-          const [tx, tz] = tileIndexToXZSafe(vis.active.to);
+          const [tx, tz] = tileToXZ(vis.active.to);
           pawn.position.x = fx + (tx - fx) * ease + ox;
           pawn.position.z = fz + (tz - fz) * ease + oz;
-          const hopHeight = vis.active.isSlide ? 0.05 : 0.09;
+          const hopHeight = vis.active.isSlide ? 0.05 : 0.08;
           pawn.position.y = BOARD_Y + 0.012 + Math.sin(t * Math.PI) * hopHeight;
-
-          if (t >= 1) {
-            vis.curTile = vis.active.to;
-            vis.active = null;
-            pawn.position.y = BOARD_Y + 0.012;
-          }
         } else {
           const [tx, tz] = tileToXZ(vis.curTile);
           pawn.position.x = tx + ox;
           pawn.position.z = tz + oz;
-          pawn.position.y = BOARD_Y + 0.012;
+          const idleBob = seat === st.currentSeat && st.winnerSeat === null ? Math.sin(elapsed * 4.2) * 0.007 : 0;
+          pawn.position.y = BOARD_Y + 0.012 + Math.max(0, idleBob);
         }
 
         if (seat === st.currentSeat && st.winnerSeat === null) {
-          activeRing.position.set(pawn.position.x, BOARD_Y + 0.018, pawn.position.z);
+          activeRing.position.set(pawn.position.x, BOARD_Y + 0.019, pawn.position.z);
           activeRing.visible = true;
         }
       }
@@ -502,10 +753,6 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
     };
     tick();
 
-    function tileIndexToXZSafe(t: number): [number, number] {
-      return tileToXZ(t);
-    }
-
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
@@ -514,6 +761,7 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
       window.removeEventListener('resize', onResize);
       woodTex.dispose();
       boardTex.dispose();
+      pawnControllers.forEach((pc) => pc.dispose());
       disposableGeos.forEach((g) => g.dispose());
       disposableMats.forEach((m) => {
         const std = m as THREE.MeshStandardMaterial;
@@ -546,7 +794,40 @@ export const SnakesLadders3DGame: React.FC<SnakesLadders3DGameProps> = ({
         turnHint={turnHint}
         subInfo={subInfo}
         isMyTurn={isMyTurn}
+        isFinished={snakesState.winnerSeat !== null}
         eventBanner={eventBanner}
+        matchupStrip={
+          players.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-black/55 px-2.5 py-1 text-[10px] text-white shadow">
+              {snakesState.activeSeats.map((s) => {
+                const rp = players.find((pl) => pl.seatIndex === s);
+                const isSelf = mySeat !== null && s === mySeat;
+                const pawnHex = rp?.pawnColor || SEAT_HEX[s % 4];
+                return (
+                  <div key={s} className="flex items-center gap-1.5">
+                    <PlayerAvatar
+                      displayName={rp?.displayName || SEAT_NAMES[s]}
+                      avatarColor={rp?.avatarColor || pawnHex}
+                      avatarUrl={rp?.avatarUrl}
+                      isBot={rp?.isBot}
+                      size="xs"
+                      highlightRing={mySeat === null ? 'none' : isSelf ? 'self' : 'enemy'}
+                    />
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-full border border-white/80 shrink-0"
+                      style={{ backgroundColor: pawnHex }}
+                      title="Warna Pion"
+                    />
+                    <span className={`font-bold ${isSelf ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      {isSelf ? 'KITA' : rp?.isBot ? 'BOT' : 'MUSUH'}
+                    </span>
+                    <span className="text-white/85">{SEAT_PAWN_LABELS[s % 4]}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : undefined
+        }
         bottomControls={
           <div className="flex items-center justify-center gap-3 rounded-2xl bg-black/35 border border-white/15 p-1.5 text-xs text-white shadow-lg">
             <button

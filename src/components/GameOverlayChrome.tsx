@@ -10,6 +10,8 @@ interface GameOverlayChromeProps {
   subInfo?: string;
   /** Apakah giliran pemain lokal sekarang */
   isMyTurn: boolean;
+  /** Apakah pertandingan sudah selesai */
+  isFinished?: boolean;
   /** Notifikasi kejadian penting ("Skak!", "Bidak dimakan!", dll.) */
   eventBanner: string | null;
   /** Slot kontrol aksi di sisi KIRI papan (misal Geser Stik & Tembak Pool) */
@@ -18,6 +20,10 @@ interface GameOverlayChromeProps {
   rightControls?: React.ReactNode;
   /** Slot tombol utama di bawah tengah (opsional, dibuat transparan agar tidak menutupi papan) */
   bottomControls?: React.ReactNode;
+  /** Slot ringkas info KITA vs MUSUH / BOT di bawah petunjuk giliran */
+  matchupStrip?: React.ReactNode;
+  /** Slot overlay tambahan (misal Notice Foto Kota Monopoly saat dibeli) */
+  extraOverlay?: React.ReactNode;
   /** Kontrol kamera 3D & Zoom +/- (aktif untuk Catur 3D dan Monopoly 3D) */
   cameraControls?: {
     isTopCamera: boolean;
@@ -29,41 +35,58 @@ interface GameOverlayChromeProps {
 }
 
 /**
- * Kerangka HUD transparan untuk semua game 3D agar tidak menghalangi papan permainan.
+ * Kerangka HUD ringan untuk semua game 3D agar papan permainan tidak terhalangi:
+ * Hijau = Giliran Kita, Merah = Giliran Musuh/Bot.
  */
 export const GameOverlayChrome: React.FC<GameOverlayChromeProps> = ({
   turnHint,
   subInfo,
   isMyTurn,
+  isFinished = false,
   eventBanner,
   leftControls,
   rightControls,
   bottomControls,
+  matchupStrip,
+  extraOverlay,
   cameraControls,
 }) => {
+  const turnStyle = isFinished
+    ? 'bg-amber-500/90 border-amber-300/80 text-black'
+    : isMyTurn
+      ? 'bg-emerald-600/88 border-emerald-300/75 text-white'
+      : 'bg-rose-600/88 border-rose-300/75 text-white';
+
   return (
     <>
-      {/* Petunjuk giliran transparan di atas papan */}
-      <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1.5 w-[min(92%,460px)]">
+      {/* Notice giliran ringkas di tepi atas tanpa memblokir papan */}
+      <div className="pointer-events-none absolute top-1.5 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1 max-w-[min(96%,520px)]">
         <div
-          className={`flex flex-wrap items-center justify-center gap-2 rounded-xl border px-3 py-1 text-[11px] shadow-md text-center ${
-            isMyTurn
-              ? 'bg-emerald-950/55 border-emerald-400/35 text-emerald-100'
-              : 'bg-black/45 border-white/15 text-white/95'
-          }`}
+          className={`flex flex-wrap items-center justify-center gap-1.5 rounded-xl border px-2.5 py-0.5 text-[10px] sm:text-[11px] shadow-md text-center transition-colors duration-200 ${turnStyle}`}
         >
-          <span className="font-bold">{turnHint}</span>
+          {!isFinished && (
+            <span
+              className={`inline-block h-2 w-2 rounded-full shrink-0 ${
+                isMyTurn ? 'bg-emerald-200' : 'bg-rose-200'
+              }`}
+            />
+          )}
+          <span className="font-extrabold tracking-tight">{turnHint}</span>
           {subInfo && (
-            <span className="text-[10px] text-white/80 font-mono-num">· {subInfo}</span>
+            <span className="hidden sm:inline text-[10px] opacity-90 font-mono-num">· {subInfo}</span>
           )}
         </div>
 
+        {matchupStrip}
+
         {eventBanner && (
-          <div className="rounded-xl border border-amber-400/50 bg-amber-500/90 px-3.5 py-1 text-xs font-extrabold text-black shadow-xl">
+          <div className="rounded-lg border border-amber-300/70 bg-amber-400/95 px-2.5 py-0.5 text-[11px] font-extrabold text-black shadow-lg">
             {eventBanner}
           </div>
         )}
       </div>
+
+      {extraOverlay}
 
       {/* Sisi Kiri Layar (transparan) */}
       {leftControls && (
@@ -72,7 +95,7 @@ export const GameOverlayChrome: React.FC<GameOverlayChromeProps> = ({
         </div>
       )}
 
-      {/* Sisi Kanan Layar (rak bola atau tombol kamera Zoom +/- & 3D untuk Catur/Monopoly) */}
+      {/* Sisi Kanan Layar (tombol kamera Zoom +/- & 3D untuk Catur/Monopoly) */}
       {(rightControls || cameraControls) && (
         <div className="pointer-events-auto absolute right-2 top-1/2 -translate-y-1/2 z-20 flex flex-col gap-1.5">
           {rightControls}
@@ -123,7 +146,7 @@ export const GameOverlayChrome: React.FC<GameOverlayChromeProps> = ({
 
       {/* Bawah Tengah (transparan agar papan terlihat jelas) */}
       {bottomControls && (
-        <div className="pointer-events-auto absolute bottom-2 left-1/2 -translate-x-1/2 z-20 w-[min(94%,520px)]">
+        <div className="pointer-events-auto absolute bottom-1.5 left-1/2 -translate-x-1/2 z-20 w-[min(94%,500px)]">
           {bottomControls}
         </div>
       )}

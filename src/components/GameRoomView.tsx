@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Bot,
+  Check,
   Coins,
   Copy,
   Eye,
@@ -14,6 +15,7 @@ import {
   MicOff,
   Monitor,
   Music,
+  Palette,
   Play,
   RotateCcw,
   Send,
@@ -31,18 +33,23 @@ import {
   EmoteEvent,
   GAME_EMOTES,
   GraphicsQuality,
+  PAWN_COLOR_OPTIONS,
   POOL_BET_OPTIONS,
   PoolMode,
   PublicUserInfo,
   RoomSnapshot,
 } from '../../shared/gameTypes';
+import { CangkulGame } from '../games/CangkulGame';
 import { Chess3DGame } from '../games/Chess3DGame';
+import { GapleGame } from '../games/GapleGame';
 import { Ludo3DGame } from '../games/Ludo3DGame';
 import { Monopoly3DGame } from '../games/Monopoly3DGame';
 import { Pool3DGame } from '../games/Pool3DGame';
+import { QiuQiuGame } from '../games/QiuQiuGame';
 import { SnakesLadders3DGame } from '../games/SnakesLadders3DGame';
 import { startCalmMusic, stopCalmMusic } from '../utils/soundFx';
 import { HowToPlayModal } from './GameOverlayChrome';
+import { PlayerAvatar } from './PlayerAvatar';
 import { PoolShopModal } from './PoolShopModal';
 
 interface GameRoomViewProps {
@@ -57,12 +64,14 @@ interface GameRoomViewProps {
   onChangeGraphics: (q: GraphicsQuality) => void;
   onUserUpdated: (user: PublicUserInfo) => void;
   onConfigPool: (poolMode: PoolMode, betAmount: number) => void;
+  onConfigSlots: (maxPlayers?: number, betAmount?: number) => void;
   onToggleMic: () => void;
   onToggleSpeaker: () => void;
   onAddBot: () => void;
   onStartGame: () => void;
   onLeaveRoom: () => void;
   onGameAction: (action: Record<string, unknown>) => void;
+  onSetPawnColor: (color: string) => void;
   onSendChat: (text: string) => void;
   onSendEmote: (emoji: string, label: string) => void;
 }
@@ -73,6 +82,9 @@ const GAME_LABELS: Record<RoomSnapshot['gameType'], string> = {
   ludo: 'Ludo 3D',
   monopoly: 'Monopoly 3D (2 Pemain)',
   snakes: 'Ular Tangga 3D',
+  gaple: 'Gaple Domino',
+  qiuqiu: 'Domino Qiu Qiu',
+  cangkul: 'Kartu Remi Cangkul',
 };
 
 export const GameRoomView: React.FC<GameRoomViewProps> = ({
@@ -87,12 +99,14 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   onChangeGraphics,
   onUserUpdated,
   onConfigPool,
+  onConfigSlots,
   onToggleMic,
   onToggleSpeaker,
   onAddBot,
   onStartGame,
   onLeaveRoom,
   onGameAction,
+  onSetPawnColor,
   onSendChat,
   onSendEmote,
 }) => {
@@ -206,10 +220,10 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
     prevMsgCountRef.current = newLen;
   }, [room.chatMessages.length, chatComposerOpen]);
 
-  // Sembunyikan otomatis notifikasi chat setelah 5 detik agar tidak mengganggu permainan
+  // Sembunyikan otomatis notifikasi chat setelah 3 detik agar tidak mengganggu permainan
   useEffect(() => {
     if (!chatToastVisible || chatComposerOpen) return;
-    const t = window.setTimeout(() => setChatToastVisible(false), 5000);
+    const t = window.setTimeout(() => setChatToastVisible(false), 3000);
     return () => clearTimeout(t);
   }, [chatToastVisible, chatComposerOpen, room.chatMessages.length]);
 
@@ -222,6 +236,8 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   const myPlayer = room.players.find((p) => p.id === user.id);
   const mySeat = myPlayer ? myPlayer.seatIndex : null;
   const isHost = room.hostId === user.id;
+  const supportsPawnColor =
+    room.gameType === 'ludo' || room.gameType === 'monopoly' || room.gameType === 'snakes';
 
   const handleCopyCode = () => {
     navigator.clipboard?.writeText(room.id).catch(() => {});
@@ -427,17 +443,55 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                   className="flex items-center justify-between rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="inline-block h-2.5 w-2.5 rounded-full shrink-0"
-                      style={{ backgroundColor: p.avatarColor }}
+                    <PlayerAvatar
+                      displayName={p.displayName}
+                      avatarColor={p.avatarColor}
+                      avatarUrl={p.avatarUrl}
+                      isBot={p.isBot}
+                      showBotTag
+                      highlightRing={p.id === user.id ? 'self' : 'enemy'}
+                      size="xs"
                     />
-                    <span className="truncate font-medium">{p.displayName}</span>
+                    <span className="truncate font-medium">
+                      {p.displayName}
+                      {p.isBot ? ' (Bot)' : p.id === user.id ? ' (Anda)' : ''}
+                    </span>
                   </div>
                   {p.micEnabled && <Mic className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
                 </div>
               ))}
             </div>
           </div>
+
+          {supportsPawnColor && myPlayer && (
+            <div>
+              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                <Palette className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Ganti Warna Pion Anda
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {PAWN_COLOR_OPTIONS.map((opt) => {
+                  const selected = myPlayer.pawnColor === opt.hex;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.name}
+                      onClick={() => onSetPawnColor(opt.hex)}
+                      className={`flex h-9 items-center justify-center rounded-lg border transition-transform ${
+                        selected
+                          ? 'scale-105 border-white ring-2 ring-[var(--accent)]'
+                          : 'border-white/20 hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: opt.hex }}
+                    >
+                      {selected && <Check className="h-4 w-4 text-white drop-shadow" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div>
             <div className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
@@ -569,66 +623,29 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               : 'relative h-full w-full overflow-hidden bg-[#06080c]'
           }
         >
-          {/* Fitur Chat Ringkas Non-Intrusif: muncul sebentar tanpa kotak gelap, atau saat panel Chat dibuka */}
-          {room.status === 'playing' && ((showLiveChatFeed && chatToastVisible) || chatComposerOpen) && (
-            <div className="pointer-events-none absolute left-2 top-11 z-20 flex flex-col gap-1 w-[min(60vw,230px)]">
-              {showLiveChatFeed && visibleFeedMessages.length > 0 && (
-                <div className="px-1.5 py-1 space-y-0.5 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                  {visibleFeedMessages.map((m) => (
-                    <div key={m.id} className="text-[11px] leading-tight text-white">
-                      <span className="font-bold" style={{ color: m.senderColor || '#fbbf24' }}>
-                        {m.senderName}:
-                      </span>{' '}
-                      <span className={m.isEmote ? 'text-amber-300 font-semibold' : 'text-white/95 break-words'}>
-                        {m.text}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {chatComposerOpen && (
-                <div className="pointer-events-auto rounded-xl border border-white/15 bg-black/70 p-2 shadow-xl space-y-1.5">
-                  <div className="flex items-center gap-1 overflow-x-auto pb-1">
-                    {GAME_EMOTES.map((em) => (
-                      <button
-                        key={em.emoji}
-                        type="button"
-                        title={em.label}
-                        onClick={() => onSendEmote(em.emoji, em.label)}
-                        className="shrink-0 rounded-lg border border-white/10 bg-[#141926] px-2 py-1 text-xs hover:border-amber-400"
-                      >
-                        {em.emoji}
-                      </button>
-                    ))}
+          {/* Notifikasi pesan masuk super ringkas & tembus klik agar tidak menutupi game */}
+          {room.status === 'playing' && showLiveChatFeed && chatToastVisible && !chatComposerOpen && visibleFeedMessages.length > 0 && (
+            <div className="pointer-events-none absolute right-2 top-2 z-20 flex flex-col gap-1 w-[min(52vw,200px)] rounded-xl bg-black/55 px-2 py-1 drop-shadow">
+              {visibleFeedMessages.slice(-2).map((m) => (
+                <div key={m.id} className="flex items-start gap-1 text-[10px] leading-tight text-white">
+                  <PlayerAvatar
+                    displayName={m.senderName}
+                    avatarColor={m.senderColor}
+                    avatarUrl={m.senderAvatar}
+                    isBot={m.senderIsBot}
+                    size="xs"
+                    className="mt-0.5 shrink-0"
+                  />
+                  <div className="min-w-0 truncate">
+                    <span className="font-bold" style={{ color: m.senderColor || '#fbbf24' }}>
+                      {m.senderName}:
+                    </span>{' '}
+                    <span className={m.isEmote ? 'text-amber-300 font-semibold' : 'text-white/95'}>
+                      {m.text}
+                    </span>
                   </div>
-                  <form onSubmit={handleChatSubmit} className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      maxLength={220}
-                      placeholder="Ketik pesan..."
-                      className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#141926] px-2.5 py-1.5 text-xs text-white outline-none focus:border-amber-400"
-                    />
-                    <button
-                      type="submit"
-                      className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg bg-amber-500 text-black"
-                      title="Kirim"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setChatComposerOpen(false)}
-                      className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg border border-white/15 text-white/75 hover:text-white"
-                      title="Tutup ketik"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </form>
                 </div>
-              )}
+              ))}
             </div>
           )}
 
@@ -717,22 +734,138 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                   </div>
                 )}
 
-                <div className="divide-y divide-[var(--border-hairline)] rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-left overflow-hidden">
+                {supportsPawnColor && myPlayer && (
+                  <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+                        <Palette className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        Pilih Warna Pion Anda
+                      </span>
+                      <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                        {PAWN_COLOR_OPTIONS.find((c) => c.hex === myPlayer.pawnColor)?.name || 'Standar Kursi'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1.5">
+                      {PAWN_COLOR_OPTIONS.map((opt) => {
+                        const selected = myPlayer.pawnColor === opt.hex;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.name}
+                            onClick={() => onSetPawnColor(opt.hex)}
+                            className={`flex h-9 w-full items-center justify-center rounded-xl border transition-transform ${
+                              selected
+                                ? 'scale-105 border-white ring-2 ring-[var(--accent)]'
+                                : 'border-white/20 hover:scale-105'
+                            }`}
+                            style={{ backgroundColor: opt.hex }}
+                          >
+                            {selected && <Check className="h-4 w-4 text-white drop-shadow" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(room.gameType === 'gaple' || room.gameType === 'qiuqiu' || room.gameType === 'cangkul') && (
+                  <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        Slot Pemain & Taruhan Koin
+                      </span>
+                      <span className="flex items-center gap-1 font-mono-num font-bold text-amber-400">
+                        <Coins className="h-3.5 w-3.5" />
+                        Saldo: {user.points.toLocaleString('id-ID')} Poin
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(room.gameType === 'gaple'
+                        ? [2, 4]
+                        : room.gameType === 'qiuqiu'
+                          ? [2, 4, 6]
+                          : [2, 4, 6, 8]
+                      ).map((slotCount) => (
+                        <button
+                          key={slotCount}
+                          type="button"
+                          disabled={!isHost || slotCount < room.players.length}
+                          onClick={() => onConfigSlots(slotCount, undefined)}
+                          className={`ios-tap min-h-[38px] flex-1 min-w-[68px] rounded-[10px] px-2.5 text-xs font-bold font-mono-num transition-colors ${
+                            room.maxPlayers === slotCount
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                              : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                          } disabled:opacity-45`}
+                        >
+                          {slotCount} Slot
+                        </button>
+                      ))}
+                    </div>
+                    <div className="space-y-1.5 pt-1 border-t border-[var(--border-hairline)]">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold text-[var(--text-secondary)]">Taruhan Meja</span>
+                        {(room.betAmount ?? 0) > 0 && (
+                          <span className="font-mono-num font-bold text-emerald-400">
+                            Pot: {((room.betAmount ?? 0) * room.maxPlayers).toLocaleString('id-ID')} Poin
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {POOL_BET_OPTIONS.map((bet) => (
+                          <button
+                            key={bet}
+                            type="button"
+                            disabled={!isHost || (bet > 0 && user.points < bet)}
+                            onClick={() => onConfigSlots(undefined, bet)}
+                            className={`ios-tap min-h-[34px] rounded-[10px] px-2.5 text-[11px] font-bold font-mono-num transition-colors ${
+                              (room.betAmount ?? 0) === bet
+                                ? 'bg-amber-500 text-black'
+                                : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                            } disabled:opacity-45`}
+                          >
+                            {bet === 0 ? 'Gratis' : `${bet.toLocaleString('id-ID')} Poin`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="max-h-56 overflow-y-auto divide-y divide-[var(--border-hairline)] rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-left">
                   {Array.from({ length: room.maxPlayers }).map((_, idx) => {
                     const p = room.players.find((pl) => pl.seatIndex === idx);
                     return (
                       <div
                         key={idx}
-                        className="flex items-center justify-between px-4 py-3 text-sm"
+                        className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
                       >
-                        <span className="text-xs text-[var(--text-secondary)] font-mono-num">
+                        <span className="text-xs text-[var(--text-secondary)] font-mono-num shrink-0">
                           Kursi {idx + 1}
                           {room.gameType === 'chess' && ` · ${idx === 0 ? 'Tim Putih' : 'Tim Hitam'}`}
                         </span>
                         {p ? (
-                          <span className="font-semibold">
-                            {p.displayName} {p.id === room.hostId ? '(Host)' : ''}
-                          </span>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {supportsPawnColor && p.pawnColor && (
+                              <span
+                                className="h-3 w-3 shrink-0 rounded-full border border-white/80"
+                                style={{ backgroundColor: p.pawnColor }}
+                                title="Warna Pion"
+                              />
+                            )}
+                            <span className="truncate font-semibold text-right">
+                              {p.displayName} {p.id === room.hostId ? '(Host)' : p.isBot ? '(Bot)' : ''}
+                            </span>
+                            <PlayerAvatar
+                              displayName={p.displayName}
+                              avatarColor={p.avatarColor}
+                              avatarUrl={p.avatarUrl}
+                              isBot={p.isBot}
+                              showBotTag
+                              highlightRing={p.id === user.id ? 'self' : 'enemy'}
+                              size="sm"
+                            />
+                          </div>
                         ) : (
                           <span className="text-xs text-[var(--text-secondary)]">Menunggu pemain...</span>
                         )}
@@ -793,6 +926,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                   tableId={user.equipped_table}
                   decalId={user.equipped_decal}
                   hintSignal={hintSignal}
+                  onOpenShop={() => setShopOpen(true)}
                   onAction={onGameAction}
                 />
               )}
@@ -800,6 +934,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                 <Chess3DGame
                   chessState={room.chessState}
                   mySeat={mySeat}
+                  players={room.players}
                   graphicsQuality={graphicsQuality}
                   easyMode={easyMode}
                   hintSignal={hintSignal}
@@ -810,6 +945,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                 <Ludo3DGame
                   ludoState={room.ludoState}
                   mySeat={mySeat}
+                  players={room.players}
                   graphicsQuality={graphicsQuality}
                   easyMode={easyMode}
                   hintSignal={hintSignal}
@@ -820,6 +956,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                 <Monopoly3DGame
                   monopolyState={room.monopolyState}
                   mySeat={mySeat}
+                  players={room.players}
                   graphicsQuality={graphicsQuality}
                   easyMode={easyMode}
                   hintSignal={hintSignal}
@@ -830,7 +967,38 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                 <SnakesLadders3DGame
                   snakesState={room.snakesState}
                   mySeat={mySeat}
+                  players={room.players}
                   graphicsQuality={graphicsQuality}
+                  easyMode={easyMode}
+                  hintSignal={hintSignal}
+                  onAction={onGameAction}
+                />
+              )}
+              {room.gameType === 'gaple' && room.gapleState && (
+                <GapleGame
+                  gapleState={room.gapleState}
+                  mySeat={mySeat}
+                  players={room.players}
+                  easyMode={easyMode}
+                  hintSignal={hintSignal}
+                  onAction={onGameAction}
+                />
+              )}
+              {room.gameType === 'qiuqiu' && room.qiuqiuState && (
+                <QiuQiuGame
+                  qiuqiuState={room.qiuqiuState}
+                  mySeat={mySeat}
+                  players={room.players}
+                  easyMode={easyMode}
+                  hintSignal={hintSignal}
+                  onAction={onGameAction}
+                />
+              )}
+              {room.gameType === 'cangkul' && room.cangkulState && (
+                <CangkulGame
+                  cangkulState={room.cangkulState}
+                  mySeat={mySeat}
+                  players={room.players}
                   easyMode={easyMode}
                   hintSignal={hintSignal}
                   onAction={onGameAction}
@@ -849,6 +1017,9 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                       room.ludoState?.statusMessage ||
                       room.monopolyState?.statusMessage ||
                       room.snakesState?.statusMessage ||
+                      room.gapleState?.statusMessage ||
+                      room.qiuqiuState?.statusMessage ||
+                      room.cangkulState?.statusMessage ||
                       'Permainan telah selesai.'}
                   </div>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -880,6 +1051,64 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Bar Ketik Chat & Emote di Bawah Layar (Terpisah dari Papan Game — Tidak Menutupi Permainan) */}
+      {chatComposerOpen && (
+        <div className="z-30 shrink-0 border-t border-white/10 bg-[#141722] px-2.5 py-1.5 text-white">
+          {showLiveChatFeed && visibleFeedMessages.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] max-h-12 overflow-y-auto">
+              {visibleFeedMessages.slice(-3).map((m) => (
+                <div key={m.id} className="flex items-center gap-1 min-w-0">
+                  <span className="font-bold shrink-0" style={{ color: m.senderColor || '#fbbf24' }}>
+                    {m.senderName}:
+                  </span>
+                  <span className={m.isEmote ? 'text-amber-300 font-semibold' : 'text-white/90 truncate max-w-[180px]'}>
+                    {m.text}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {GAME_EMOTES.map((em) => (
+              <button
+                key={em.emoji}
+                type="button"
+                title={em.label}
+                onClick={() => onSendEmote(em.emoji, em.label)}
+                className="shrink-0 rounded-lg border border-white/10 bg-[#1e2334] px-2 py-1 text-xs hover:border-amber-400"
+              >
+                {em.emoji}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={handleChatSubmit} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              maxLength={220}
+              placeholder="Ketik pesan chat tanpa menutup papan..."
+              className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#0f131f] px-3 py-2 text-xs text-white outline-none focus:border-amber-400"
+            />
+            <button
+              type="submit"
+              className="flex min-h-[38px] min-w-[40px] items-center justify-center rounded-lg bg-amber-500 text-black font-bold"
+              title="Kirim"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setChatComposerOpen(false)}
+              className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-white/15 text-white/75 hover:text-white"
+              title="Tutup chat"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Modal Cara Main & Tutorial Pertama Kali */}
       <HowToPlayModal

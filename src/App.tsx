@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
+  Camera,
   Check,
   ChevronRight,
   Coins,
@@ -29,7 +30,8 @@ import {
 import { AuthModal } from './components/AuthModal';
 import { GameRoomView } from './components/GameRoomView';
 import { OwnerPanel } from './components/OwnerPanel';
-import { PoolRoomConfigModal, PoolShopModal } from './components/PoolShopModal';
+import { PlayerAvatar, ProfileAvatarModal } from './components/PlayerAvatar';
+import { PoolRoomConfigModal, PoolShopModal, TableBetConfigModal } from './components/PoolShopModal';
 import { useVoiceChat } from './hooks/useVoiceChat';
 
 interface GameCatalogItem {
@@ -93,14 +95,45 @@ const GAME_CATALOG: GameCatalogItem[] = [
     image: '/src/assets/images/game_snakes_cover_1796657225239.jpg',
     gradient: 'from-amber-950 to-emerald-950',
   },
+  {
+    id: 'gaple',
+    shortTitle: 'Gaple',
+    title: 'Gaple Domino Nusantara',
+    meta: '2 atau 4 Pemain · Domino Klasik · Adu Biji',
+    description:
+      'Permainan domino Gaple autentik dengan pilihan 2 pemain (ambil tumpukan) atau 4 pemain penuh tanpa sisa batu.',
+    image: '/src/assets/images/game_gaple_cover_1796735637467.jpg',
+    gradient: 'from-amber-950 to-emerald-950',
+  },
+  {
+    id: 'qiuqiu',
+    shortTitle: 'Qiu Qiu',
+    title: 'Domino Qiu Qiu (99)',
+    meta: '2–6 Pemain · 5 Ronde · Enam Dewa & Balak',
+    description:
+      'Domino QiuQiu 4 kartu dengan tahap taruhan 3 kartu ke 4 kartu, evaluasi otomatis pasangan terbaik, dan showdown koin.',
+    image: '/src/assets/images/game_qiuqiu_cover_1796735639223.jpg',
+    gradient: 'from-rose-950 to-amber-950',
+  },
+  {
+    id: 'cangkul',
+    shortTitle: 'Cangkul',
+    title: 'Kartu Remi Cangkul',
+    meta: '2–8 Slot Pemain · Ikut Jenis / Cangkul Kartu',
+    description:
+      'Kartu Remi Cangkulan seru hingga 8 pemain sekaligus! Ikuti jenis wajib di meja atau cangkul kartu dari tumpukan sampai cocok.',
+    image: '/src/assets/images/game_cangkul_cover_1796735636751.jpg',
+    gradient: 'from-emerald-950 to-stone-950',
+  },
 ];
 
 export default function App() {
   // Auth token kept strictly in React memory (never localStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<PublicUserInfo | null>(null);
-  const [ownerClaimed, setOwnerClaimed] = useState(true);
+  const [ownerClaimed, setOwnerClaimed] = useState(false);
   const [ownerEnvConfigured, setOwnerEnvConfigured] = useState(false);
+  const [ownerSyncSignal, setOwnerSyncSignal] = useState(0);
   const [providers, setProviders] = useState({
     instagramOAuth: false,
     tiktokOAuth: false,
@@ -139,8 +172,18 @@ export default function App() {
   const [authInitialTab, setAuthInitialTab] = useState<'player' | 'owner'>('player');
   const [graphicsModalOpen, setGraphicsModalOpen] = useState(false);
   const [poolShopOpen, setPoolShopOpen] = useState(false);
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
   const [poolConfigModal, setPoolConfigModal] = useState<{ open: boolean; withBot: boolean }>({
     open: false,
+    withBot: false,
+  });
+  const [tableBetModal, setTableBetModal] = useState<{
+    open: boolean;
+    gameType: 'gaple' | 'qiuqiu' | 'cangkul';
+    withBot: boolean;
+  }>({
+    open: false,
+    gameType: 'gaple',
     withBot: false,
   });
 
@@ -155,8 +198,20 @@ export default function App() {
   const [activeEmotes, setActiveEmotes] = useState<EmoteEvent[]>([]);
   const lobbyChatEndRef = useRef<HTMLDivElement | null>(null);
   const emoteTimersRef = useRef<number[]>([]);
+  const [launchSlotPreset, setLaunchSlotPreset] = useState<Record<string, number>>({
+    gaple: 4,
+    qiuqiu: 4,
+    cangkul: 8,
+  });
   const pendingRoomIntentRef = useRef<
-    | { type: 'create'; gameType: GameType; withBot: boolean; poolMode?: PoolMode; betAmount?: number }
+    | {
+        type: 'create';
+        gameType: GameType;
+        withBot: boolean;
+        poolMode?: PoolMode;
+        betAmount?: number;
+        maxPlayers?: number;
+      }
     | { type: 'join'; roomId: string }
     | null
   >(null);
@@ -302,6 +357,7 @@ export default function App() {
               withBot: intent.withBot,
               poolMode: intent.poolMode,
               betAmount: intent.betAmount,
+              maxPlayers: intent.maxPlayers,
             })
           );
         } else {
@@ -315,6 +371,9 @@ export default function App() {
         const msg = JSON.parse(event.data);
         if (msg.type === 'room:list') {
           setRooms(msg.rooms || []);
+          setOwnerSyncSignal((n) => n + 1);
+        } else if (msg.type === 'owner:sync') {
+          setOwnerSyncSignal((n) => n + 1);
         } else if (msg.type === 'room:state') {
           setCurrentRoom(msg.room);
           setView('room');
@@ -338,6 +397,7 @@ export default function App() {
           setLobbyMessages((prev) => [...prev.slice(-59), msg.message as ChatMessage]);
         } else if (msg.type === 'theme:updated' && msg.settings) {
           setSettings(msg.settings);
+          setOwnerSyncSignal((n) => n + 1);
         } else if (msg.type === 'error' && msg.message) {
           setRoomError(msg.message);
         } else if (msg.type?.startsWith('rtc:')) {
@@ -385,17 +445,26 @@ export default function App() {
     setActiveEmotes([]);
     setLobbyMessages([]);
     setView('lobby');
+    loadBootstrap(null);
   };
 
   const dispatchCreateRoom = (
     gameType: GameType,
     withBot: boolean,
     poolMode?: PoolMode,
-    betAmount?: number
+    betAmount?: number,
+    maxPlayers?: number
   ) => {
     setRoomError(null);
     if (!user || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      pendingRoomIntentRef.current = { type: 'create', gameType, withBot, poolMode, betAmount };
+      pendingRoomIntentRef.current = {
+        type: 'create',
+        gameType,
+        withBot,
+        poolMode,
+        betAmount,
+        maxPlayers,
+      };
       setAuthInitialTab('player');
       setAuthModalOpen(true);
       return;
@@ -407,6 +476,7 @@ export default function App() {
         withBot,
         poolMode,
         betAmount,
+        maxPlayers,
       })
     );
   };
@@ -416,7 +486,12 @@ export default function App() {
       setPoolConfigModal({ open: true, withBot });
       return;
     }
-    dispatchCreateRoom(gameType, withBot);
+    if (gameType === 'gaple' || gameType === 'qiuqiu' || gameType === 'cangkul') {
+      setTableBetModal({ open: true, gameType, withBot });
+      return;
+    }
+    const maxPlayers = launchSlotPreset[gameType];
+    dispatchCreateRoom(gameType, withBot, undefined, undefined, maxPlayers);
   };
 
   const joinRoom = (roomId: string) => {
@@ -532,9 +607,15 @@ export default function App() {
                       setView('lobby');
                       setIosTab('settings');
                     }}
-                    className="ios-tap rounded-full bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold min-h-[36px] max-w-[115px] truncate"
+                    className="ios-tap flex items-center gap-2 rounded-full bg-[var(--bg-elevated)] pl-1.5 pr-3 py-1 text-xs font-semibold min-h-[36px] max-w-[140px]"
                   >
-                    {user.display_name}
+                    <PlayerAvatar
+                      displayName={user.display_name}
+                      avatarColor={user.avatar_color}
+                      avatarUrl={user.avatar_url}
+                      size="xs"
+                    />
+                    <span className="truncate">{user.display_name}</span>
                   </button>
                 </>
               ) : (
@@ -568,6 +649,9 @@ export default function App() {
           onChangeGraphics={handleChangeGraphics}
           onUserUpdated={setUser}
           onConfigPool={(poolMode, betAmount) => sendWs({ type: 'room:config_pool', poolMode, betAmount })}
+          onConfigSlots={(maxPlayers, betAmount) =>
+            sendWs({ type: 'room:config_slots', maxPlayers, betAmount })
+          }
           onToggleMic={voice.toggleMic}
           onToggleSpeaker={voice.toggleSpeaker}
           onAddBot={() => sendWs({ type: 'room:add_bot' })}
@@ -578,6 +662,7 @@ export default function App() {
             sendWs({ type: 'room:leave' });
           }}
           onGameAction={(action) => sendWs({ type: 'game:action', action })}
+          onSetPawnColor={(color) => sendWs({ type: 'room:set_pawn_color', color })}
           onSendChat={(text) => sendWs({ type: 'chat:send', text })}
           onSendEmote={(emoji, label) => sendWs({ type: 'emote:send', emoji, label })}
         />
@@ -587,8 +672,15 @@ export default function App() {
           currentSettings={settings}
           callbacks={callbacks}
           providers={providers}
+          syncSignal={ownerSyncSignal}
+          liveRooms={rooms}
           onSettingsSaved={(updated) => setSettings(updated)}
-          onBackToLobby={() => setView('lobby')}
+          onBackToLobby={() => {
+            if (window.location.hash === '#owner') {
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+            }
+            setView('lobby');
+          }}
         />
       ) : (
         <>
@@ -682,7 +774,7 @@ export default function App() {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-4 sm:gap-5">
+                  <div className="grid grid-cols-4 gap-3 sm:gap-5">
                     {GAME_CATALOG.map((game) => {
                       const active = selectedAppId === game.id;
                       return (
@@ -742,6 +834,39 @@ export default function App() {
                     </div>
                   </div>
 
+                  {(selectedApp.id === 'gaple' ||
+                    selectedApp.id === 'qiuqiu' ||
+                    selectedApp.id === 'cangkul') && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        Pilih Slot Meja
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {(selectedApp.id === 'gaple'
+                          ? [2, 4]
+                          : selectedApp.id === 'qiuqiu'
+                            ? [2, 4, 6]
+                            : [2, 4, 6, 8]
+                        ).map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() =>
+                              setLaunchSlotPreset((prev) => ({ ...prev, [selectedApp.id]: cnt }))
+                            }
+                            className={`ios-tap min-h-[34px] rounded-[9px] px-2.5 font-mono-num text-[11px] font-bold transition-colors ${
+                              (launchSlotPreset[selectedApp.id] ?? cnt) === cnt
+                                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {cnt} Pemain
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-3 pt-1">
                     <button
                       type="button"
@@ -798,7 +923,7 @@ export default function App() {
                 {!user ? (
                   <div className="surface-card rounded-[24px] p-7 text-center space-y-4">
                     <p className="text-sm text-[var(--text-secondary)] max-w-md mx-auto">
-                      Masuk dengan WhatsApp, Instagram, TikTok, atau Username untuk melihat meja aktif dan menyalakan Open Mic.
+                      Masuk dengan Gmail, WhatsApp, Instagram, atau Username untuk melihat meja aktif dan menyalakan Open Mic.
                     </p>
                     <button
                       type="button"
@@ -843,7 +968,7 @@ export default function App() {
                                 : '8 BALL'
                               : r.gameType.toUpperCase()}{' '}
                             · {r.playerCount}/{r.maxPlayers}
-                            {r.gameType === 'pool' && (r.betAmount ?? 0) > 0
+                            {(r.betAmount ?? 0) > 0
                               ? ` · ${r.betAmount?.toLocaleString('id-ID')} Poin`
                               : ''}
                           </div>
@@ -929,12 +1054,21 @@ export default function App() {
                               className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
                             >
                               {!isMine && (
-                                <span
-                                  className="px-2 pb-0.5 text-[11px] font-semibold"
-                                  style={{ color: m.senderColor || 'var(--text-secondary)' }}
-                                >
-                                  {m.senderName}
-                                </span>
+                                <div className="flex items-center gap-1.5 px-1 pb-1">
+                                  <PlayerAvatar
+                                    displayName={m.senderName}
+                                    avatarColor={m.senderColor}
+                                    avatarUrl={m.senderAvatar}
+                                    isBot={m.senderIsBot}
+                                    size="xs"
+                                  />
+                                  <span
+                                    className="text-[11px] font-semibold"
+                                    style={{ color: m.senderColor || 'var(--text-secondary)' }}
+                                  >
+                                    {m.senderName}
+                                  </span>
+                                </div>
                               )}
                               <div
                                 className={`max-w-[82%] px-3.5 py-2 text-xs leading-relaxed break-words ${
@@ -992,9 +1126,19 @@ export default function App() {
                 {/* Apple ID / Player Profile Card */}
                 <div className="surface-card rounded-[20px] p-4 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="ios-squircle flex h-14 w-14 shrink-0 items-center justify-center bg-gradient-to-br from-[#0a84ff] to-[#5e5ce6] text-xl font-bold text-white">
-                      {user ? user.display_name.slice(0, 1).toUpperCase() : 'L'}
-                    </div>
+                    {user ? (
+                      <PlayerAvatar
+                        displayName={user.display_name}
+                        avatarColor={user.avatar_color}
+                        avatarUrl={user.avatar_url}
+                        size="lg"
+                        highlightRing="self"
+                      />
+                    ) : (
+                      <div className="ios-squircle flex h-12 w-12 shrink-0 items-center justify-center bg-gradient-to-br from-[#0a84ff] to-[#5e5ce6] text-xl font-bold text-white">
+                        L
+                      </div>
+                    )}
                     <div className="min-w-0">
                       <div className="font-display text-base font-bold truncate">
                         {user ? user.display_name : 'Tamu luthfigame'}
@@ -1002,11 +1146,20 @@ export default function App() {
                       <div className="text-xs text-[var(--text-secondary)] truncate">
                         {user
                           ? `${user.points.toLocaleString('id-ID')} Poin · ${user.role === 'owner' ? 'Owner' : 'Pemain Online'}`
-                          : 'Masuk via WhatsApp, Instagram, TikTok, atau Username'}
+                          : 'Masuk via Gmail, WhatsApp, Instagram, atau Username'}
                       </div>
                     </div>
                   </div>
-                  {!user && (
+                  {user ? (
+                    <button
+                      type="button"
+                      onClick={() => setAvatarModalOpen(true)}
+                      className="ios-tap inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-hairline)] px-3.5 py-2 text-xs font-semibold min-h-[40px] shrink-0 hover:border-[var(--accent)]"
+                    >
+                      <Camera className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>Ganti Foto</span>
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => {
@@ -1022,6 +1175,25 @@ export default function App() {
 
                 {/* Grouped Settings List */}
                 <div className="surface-card rounded-[20px] divide-y divide-[var(--border-hairline)] overflow-hidden">
+                  {user && (
+                    <button
+                      type="button"
+                      onClick={() => setAvatarModalOpen(true)}
+                      className="ios-tap flex w-full items-center justify-between px-4 py-3.5 text-left min-h-[54px]"
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#30d158] text-black">
+                          <Camera className="h-4 w-4" />
+                        </span>
+                        <span className="text-sm font-medium">Foto Profil Pemain</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                        <span>{user.avatar_url ? 'Terpasang' : 'Default'}</span>
+                        <ChevronRight className="h-4 w-4" />
+                      </div>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setGraphicsModalOpen(true)}
@@ -1233,6 +1405,22 @@ export default function App() {
         }}
       />
 
+      {/* Gaple / QiuQiu / Cangkul Pre-Game Bet & Slot Config Modal */}
+      <TableBetConfigModal
+        isOpen={tableBetModal.open}
+        gameType={tableBetModal.gameType}
+        initialSlots={launchSlotPreset[tableBetModal.gameType] ?? 4}
+        withBot={tableBetModal.withBot}
+        userPoints={user?.points ?? 10000}
+        onClose={() => setTableBetModal((prev) => ({ ...prev, open: false }))}
+        onConfirm={(slots, betAmount, withBot) => {
+          const gType = tableBetModal.gameType;
+          setLaunchSlotPreset((prev) => ({ ...prev, [gType]: slots }));
+          setTableBetModal((prev) => ({ ...prev, open: false }));
+          dispatchCreateRoom(gType, withBot, undefined, betAmount, slots);
+        }}
+      />
+
       {/* Toko Stik, Meja & Gambar Meja Pool */}
       {user && (
         <PoolShopModal
@@ -1241,6 +1429,16 @@ export default function App() {
           authToken={authToken}
           onClose={() => setPoolShopOpen(false)}
           onUserUpdated={setUser}
+        />
+      )}
+
+      {/* Modal Foto Profil Pemain */}
+      {avatarModalOpen && user && (
+        <ProfileAvatarModal
+          user={user}
+          authToken={authToken}
+          onClose={() => setAvatarModalOpen(false)}
+          onUpdated={setUser}
         />
       )}
     </div>
