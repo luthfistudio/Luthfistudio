@@ -6,7 +6,10 @@ export type GameType =
   | 'snakes'
   | 'gaple'
   | 'qiuqiu'
-  | 'cangkul';
+  | 'cangkul'
+  | 'sambungkata'
+  | 'tebakkata'
+  | 'tts';
 export type PoolMode = '8ball' | '9ball' | 'tournament';
 export type GraphicsQuality = 'hd' | 'sedang' | 'petato';
 export type ThemePreset = 'obsidian' | 'emerald' | 'ivory' | 'crimson';
@@ -109,6 +112,56 @@ export interface PublicUserInfo {
   created_at: string;
   last_login_at: string;
   login_count: number;
+  play_seconds?: number;
+}
+
+export interface LeaderboardEntry {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_color: string;
+  avatar_url: string | null;
+  points: number;
+  play_seconds: number;
+}
+
+export interface LeaderboardData {
+  topPlayTime: LeaderboardEntry[];
+  topPoints: LeaderboardEntry[];
+}
+
+export interface MusicTrackItem {
+  id: string;
+  title: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  url: string;
+  source_type?: 'file' | 'youtube';
+  youtube_id?: string | null;
+  uploaded_by_id?: string | null;
+  uploaded_by_name?: string | null;
+  created_at: string;
+}
+
+export interface MusicRequestItem {
+  id: string;
+  trackId: string;
+  trackTitle: string;
+  requestedById: string;
+  requestedByName: string;
+  createdAt: string;
+}
+
+export interface MusicSyncState {
+  tracks: MusicTrackItem[];
+  currentTrackId: string | null;
+  currentTrackIndex: number;
+  startedAtMs: number;
+  requestQueue: MusicRequestItem[];
+  skipVotes: string[];
+  skipThreshold: number;
+  onlineCount: number;
 }
 
 export interface RoomPlayer {
@@ -171,13 +224,23 @@ export interface PoolTrailPoint {
   frames: Array<{ x: number; z: number; pocketed: boolean }>;
 }
 
+export type ChessMode = '1v1' | 'tournament';
+
+export interface TournamentMatch {
+  matchIndex: number;
+  seatA: number;
+  seatB: number | null; // null = BYE (lolos otomatis ke babak berikutnya)
+  winnerSeat: number | null;
+  status: 'pending' | 'playing' | 'finished';
+}
+
 export interface PoolTournamentBracket {
-  round: 'semifinal_1' | 'semifinal_2' | 'final' | 'finished';
-  sf1: [number, number];
-  sf2: [number, number];
-  sf1Winner: number | null;
-  sf2Winner: number | null;
-  finalPair: [number, number] | null;
+  roundIndex: number;
+  roundName: string;
+  totalPlayers: number;
+  matches: TournamentMatch[];
+  currentMatchIndex: number;
+  eliminatedSeats: number[];
   championSeat: number | null;
 }
 
@@ -202,18 +265,20 @@ export interface PoolState {
 }
 
 // ============================================================================
-// CHESS STATE (Strictly 2 Players)
+// CHESS STATE (1v1 or Custom Multi-Player Tournament)
 // ============================================================================
 export interface ChessState {
+  mode?: ChessMode;
+  tournament?: PoolTournamentBracket;
   fen: string;
   turn: 'w' | 'b';
-  activeSeats: number[]; // 0 = Putih, 1 = Hitam
+  activeSeats: number[]; // [whiteSeat, blackSeat]
   activeSeat: number;
   lastMove: { from: string; to: string } | null;
   inCheck: boolean;
   isCheckmate: boolean;
   isDraw: boolean;
-  winnerSeat: number | null; // 0 = Tim Putih, 1 = Tim Hitam
+  winnerSeat: number | null;
   moveHistory: string[];
   statusMessage: string;
 }
@@ -436,6 +501,86 @@ export interface CangkulState {
   statusMessage: string;
 }
 
+// ============================================================================
+// SAMBUNG KATA (2, 3, OR 4 PLAYERS)
+// ============================================================================
+export interface SambungKataEntry {
+  seat: number;
+  word: string;
+  points: number;
+}
+
+export interface SambungKataState {
+  activeSeats: number[];
+  maxSlots: 2 | 3 | 4;
+  currentSeat: number;
+  eliminatedSeats: number[];
+  lives: Record<number, number>;
+  scores: Record<number, number>;
+  requiredStart: string;
+  currentWord: string;
+  usedWords: string[];
+  history: SambungKataEntry[];
+  roundCount: number;
+  winnerSeat: number | null;
+  statusMessage: string;
+}
+
+// ============================================================================
+// TEBAK KATA (2, 3, OR 4 PLAYERS)
+// ============================================================================
+export interface TebakKataState {
+  activeSeats: number[];
+  maxSlots: 2 | 3 | 4;
+  currentSeat: number;
+  roundNumber: number;
+  maxRounds: number;
+  category: string;
+  clue: string;
+  secretLength: number;
+  revealedMask: string[];
+  guessedLetters: string[];
+  wrongLetters: string[];
+  maxWrong: number;
+  scores: Record<number, number>;
+  solvedWord: string | null;
+  roundFinished: boolean;
+  winnerSeat: number | null;
+  statusMessage: string;
+}
+
+// ============================================================================
+// TTS / TEKA-TEKI SILANG (2, 3, OR 4 PLAYERS)
+// ============================================================================
+export interface TtsClueItem {
+  id: string;
+  number: number;
+  direction: 'across' | 'down';
+  row: number;
+  col: number;
+  length: number;
+  clue: string;
+  solved: boolean;
+  solvedBySeat: number | null;
+}
+
+export interface TtsState {
+  activeSeats: number[];
+  maxSlots: 2 | 3 | 4;
+  currentSeat: number;
+  puzzleIndex: number;
+  puzzleTitle: string;
+  rows: number;
+  cols: number;
+  layout: string[]; // '#' = blok hitam, '.' = kotak huruf
+  numbers: Record<string, number>; // "r,c" -> clue number
+  filledGrid: Record<string, string>; // "r,c" -> huruf benar yang sudah terisi
+  clues: TtsClueItem[];
+  scores: Record<number, number>;
+  winnerSeat: number | null;
+  statusMessage: string;
+}
+
 export const MONOPOLY_TILES: MonopolyTileDef[] = [
   { index: 0, name: 'MULAI (GO)', type: 'go' },
   { index: 1, name: 'Kota Lama', city: 'Semarang', cityKey: 'semarang', landmarkDesc: 'Kawasan cagar budaya kolonial Jawa Tengah', type: 'property', price: 60, rent: [2, 10, 30, 90, 160, 250], color: '#8B5A2B', group: 'brown' },
@@ -484,6 +629,7 @@ export interface RoomSummary {
   name: string;
   gameType: GameType;
   poolMode?: PoolMode;
+  chessMode?: ChessMode;
   betAmount?: number;
   status: 'waiting' | 'playing' | 'finished';
   playerCount: number;
@@ -496,6 +642,7 @@ export interface RoomSnapshot {
   name: string;
   gameType: GameType;
   poolMode?: PoolMode;
+  chessMode?: ChessMode;
   betAmount?: number;
   hostId: string;
   maxPlayers: number;
@@ -510,4 +657,7 @@ export interface RoomSnapshot {
   gapleState?: GapleState;
   qiuqiuState?: QiuQiuState;
   cangkulState?: CangkulState;
+  sambungkataState?: SambungKataState;
+  tebakkataState?: TebakKataState;
+  ttsState?: TtsState;
 }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Award, Check, Coins, Paintbrush, ShoppingBag, Trophy, X } from 'lucide-react';
+import { Award, Check, Coins, Minus, Paintbrush, Plus, ShoppingBag, Swords, Trophy, Users, X } from 'lucide-react';
 import {
+  ChessMode,
   POOL_BET_OPTIONS,
   POOL_CUES,
   POOL_DECALS,
@@ -382,11 +383,13 @@ interface PoolRoomConfigModalProps {
   withBot: boolean;
   userPoints: number;
   onClose: () => void;
-  onConfirm: (poolMode: PoolMode, betAmount: number, withBot: boolean) => void;
+  onConfirm: (poolMode: PoolMode, betAmount: number, withBot: boolean, maxPlayers?: number) => void;
 }
 
+const TOURNAMENT_PRESETS = [4, 6, 8, 12, 16];
+
 /**
- * Dialog pengaturan Mode (8 Ball / 9 Ball / Turnamen) dan Pilihan Taruhan Poin sebelum membuat meja Pool.
+ * Dialog pengaturan Mode (8 Ball / 9 Ball / Turnamen Custom) dan Pilihan Taruhan Poin sebelum membuat meja Pool.
  */
 export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
   isOpen,
@@ -398,6 +401,7 @@ export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
   const [poolMode, setPoolMode] = useState<PoolMode>('8ball');
   const [betAmount, setBetAmount] = useState<number>(100);
   const [playBot, setPlayBot] = useState<boolean>(withBot);
+  const [tournamentPlayers, setTournamentPlayers] = useState<number>(4);
 
   React.useEffect(() => {
     setPlayBot(withBot);
@@ -405,13 +409,15 @@ export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
 
   if (!isOpen) return null;
 
+  const clampTournament = (val: number) => Math.max(3, Math.min(16, Math.round(val || 4)));
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4">
       <div className="surface-card max-h-[92dvh] overflow-y-auto w-full max-w-lg rounded-t-[28px] sm:rounded-[26px] p-6 pb-8 sm:pb-6 shadow-2xl space-y-5">
         <div className="mx-auto -mt-1 h-1 w-10 rounded-full bg-white/25 sm:hidden" />
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-4">
           <div>
-            <h2 className="font-display text-xl font-bold">Pilih Mode & Taruhan Pool</h2>
+            <h2 className="font-display text-xl font-bold">Pilih Mode &amp; Taruhan Pool</h2>
             <div className="mt-0.5 flex items-center gap-1.5 text-xs font-semibold text-amber-400 font-mono-num">
               <Coins className="h-3.5 w-3.5" />
               <span>Poin Anda: {userPoints.toLocaleString('id-ID')}</span>
@@ -434,7 +440,7 @@ export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
               [
                 { id: '8ball', title: '8 Ball', desc: '2 Pemain · Klasik 15 Bola', icon: Award },
                 { id: '9ball', title: '9 Ball', desc: '2 Pemain · Bola Terkecil', icon: Award },
-                { id: 'tournament', title: 'Turnamen', desc: '4 Pemain · Sistem Gugur', icon: Trophy },
+                { id: 'tournament', title: 'Turnamen', desc: '3–16 Pemain · Sistem Gugur', icon: Trophy },
               ] as const
             ).map((m) => {
               const Icon = m.icon;
@@ -459,6 +465,65 @@ export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
             })}
           </div>
         </div>
+
+        {poolMode === 'tournament' && (
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+                <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Jumlah Peserta Turnamen (3–16)
+              </span>
+              <span className="font-mono-num font-bold text-[var(--accent)]">
+                {tournamentPlayers} Orang
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {TOURNAMENT_PRESETS.map((cnt) => (
+                <button
+                  key={cnt}
+                  type="button"
+                  onClick={() => setTournamentPlayers(cnt)}
+                  className={`min-h-[36px] rounded-lg border text-xs font-bold font-mono-num transition-colors ${
+                    tournamentPlayers === cnt
+                      ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {cnt}P
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11px] text-[var(--text-secondary)]">Atur Custom:</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTournamentPlayers((n) => clampTournament(n - 1))}
+                  aria-label="Kurangi peserta"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <input
+                  type="number"
+                  min={3}
+                  max={16}
+                  value={tournamentPlayers}
+                  onChange={(e) => setTournamentPlayers(clampTournament(Number(e.target.value)))}
+                  className="h-8 w-14 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-center font-mono-num text-xs font-bold outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setTournamentPlayers((n) => clampTournament(n + 1))}
+                  aria-label="Tambah peserta"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="space-y-2">
           <div className="text-xs font-semibold text-[var(--text-secondary)]">
@@ -512,10 +577,205 @@ export const PoolRoomConfigModal: React.FC<PoolRoomConfigModalProps> = ({
 
         <button
           type="button"
-          onClick={() => onConfirm(poolMode, betAmount, playBot)}
+          onClick={() =>
+            onConfirm(
+              poolMode,
+              betAmount,
+              playBot,
+              poolMode === 'tournament' ? tournamentPlayers : 2
+            )
+          }
           className="min-h-[46px] w-full rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] transition-colors"
         >
-          Buat Meja {poolMode === '9ball' ? '9 Ball' : poolMode === 'tournament' ? 'Turnamen Pool' : '8 Ball Pool'}
+          Buat Meja{' '}
+          {poolMode === '9ball'
+            ? '9 Ball'
+            : poolMode === 'tournament'
+              ? `Turnamen Pool (${tournamentPlayers} Pemain)`
+              : '8 Ball Pool'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+interface ChessRoomConfigModalProps {
+  isOpen: boolean;
+  withBot: boolean;
+  onClose: () => void;
+  onConfirm: (chessMode: ChessMode, withBot: boolean, maxPlayers: number) => void;
+}
+
+/**
+ * Dialog pengaturan Mode Catur (Duel 1v1 atau Turnamen Custom 3–16 Pemain) sebelum membuat meja Catur.
+ */
+export const ChessRoomConfigModal: React.FC<ChessRoomConfigModalProps> = ({
+  isOpen,
+  withBot,
+  onClose,
+  onConfirm,
+}) => {
+  const [chessMode, setChessMode] = useState<ChessMode>('1v1');
+  const [playBot, setPlayBot] = useState<boolean>(withBot);
+  const [tournamentPlayers, setTournamentPlayers] = useState<number>(4);
+
+  React.useEffect(() => {
+    setPlayBot(withBot);
+  }, [withBot, isOpen]);
+
+  if (!isOpen) return null;
+
+  const clampTournament = (val: number) => Math.max(3, Math.min(16, Math.round(val || 4)));
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4">
+      <div className="surface-card max-h-[92dvh] overflow-y-auto w-full max-w-lg rounded-t-[28px] sm:rounded-[26px] p-6 pb-8 sm:pb-6 shadow-2xl space-y-5">
+        <div className="mx-auto -mt-1 h-1 w-10 rounded-full bg-white/25 sm:hidden" />
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-4">
+          <div>
+            <h2 className="font-display text-xl font-bold">Pilih Mode Catur 3D</h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Main duel 1v1 atau adakan Turnamen Sistem Gugur hingga 16 pemain.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup"
+            className="ios-tap flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-[var(--text-secondary)]">Mode Permainan</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setChessMode('1v1')}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3.5 text-left transition-colors ${
+                chessMode === '1v1'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] hover:border-[var(--text-secondary)]'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-sm font-bold">
+                <Swords className="h-4 w-4 text-[var(--accent)]" />
+                <span>Duel 1v1</span>
+              </div>
+              <span className="text-[11px] text-[var(--text-secondary)]">2 Pemain · Putih vs Hitam</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setChessMode('tournament')}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3.5 text-left transition-colors ${
+                chessMode === 'tournament'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] hover:border-[var(--text-secondary)]'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-sm font-bold">
+                <Trophy className="h-4 w-4 text-[var(--accent)]" />
+                <span>Turnamen Custom</span>
+              </div>
+              <span className="text-[11px] text-[var(--text-secondary)]">3–16 Pemain · Sistem Gugur</span>
+            </button>
+          </div>
+        </div>
+
+        {chessMode === 'tournament' && (
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+                <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Jumlah Peserta Turnamen (3–16)
+              </span>
+              <span className="font-mono-num font-bold text-[var(--accent)]">
+                {tournamentPlayers} Orang
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {TOURNAMENT_PRESETS.map((cnt) => (
+                <button
+                  key={cnt}
+                  type="button"
+                  onClick={() => setTournamentPlayers(cnt)}
+                  className={`min-h-[36px] rounded-lg border text-xs font-bold font-mono-num transition-colors ${
+                    tournamentPlayers === cnt
+                      ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {cnt}P
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11px] text-[var(--text-secondary)]">Atur Custom:</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTournamentPlayers((n) => clampTournament(n - 1))}
+                  aria-label="Kurangi peserta"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <input
+                  type="number"
+                  min={3}
+                  max={16}
+                  value={tournamentPlayers}
+                  onChange={(e) => setTournamentPlayers(clampTournament(Number(e.target.value)))}
+                  className="h-8 w-14 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-center font-mono-num text-xs font-bold outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setTournamentPlayers((n) => clampTournament(n + 1))}
+                  aria-label="Tambah peserta"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-3">
+          <span className="text-xs font-semibold">Lawan Awal</span>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPlayBot(false)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                !playBot ? 'bg-[var(--accent)] text-[var(--accent-fg)]' : 'text-[var(--text-secondary)]'
+              }`}
+            >
+              Multiplayer Online
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlayBot(true)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                playBot ? 'bg-[var(--accent)] text-[var(--accent-fg)]' : 'text-[var(--text-secondary)]'
+              }`}
+            >
+              Otomatis + Bot
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onConfirm(chessMode, playBot, chessMode === 'tournament' ? tournamentPlayers : 2)}
+          className="min-h-[46px] w-full rounded-xl bg-[var(--accent)] py-3 text-sm font-bold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] transition-colors"
+        >
+          {chessMode === 'tournament'
+            ? `Buat Turnamen Catur (${tournamentPlayers} Pemain)`
+            : 'Buat Meja Catur 1v1'}
         </button>
       </div>
     </div>

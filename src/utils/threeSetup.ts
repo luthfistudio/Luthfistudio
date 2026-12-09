@@ -58,7 +58,7 @@ export function createStudioScene(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.84;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.setSize(width, height);
   container.appendChild(renderer.domElement);
 
@@ -108,15 +108,15 @@ export function createStudioScene(
       renderer.shadowMap.enabled = false;
       keyLight.castShadow = false;
     } else if (q === 'hd') {
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.shadowMap.enabled = true;
-      keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(2048, 2048);
-    } else if (q === 'sedang') {
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       renderer.shadowMap.enabled = true;
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(1024, 1024);
+    } else if (q === 'sedang') {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.0));
+      renderer.shadowMap.enabled = true;
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(512, 512);
     } else {
       // petato
       renderer.setPixelRatio(0.75);
@@ -171,21 +171,22 @@ export function createFeltTexture(
   ctx.fillStyle = baseHex;
   ctx.fillRect(0, 0, 1024, 512);
 
-  // Pencahayaan lembut di tengah meja karpet biliar
-  const grad = ctx.createRadialGradient(512, 256, 60, 512, 256, 560);
-  grad.addColorStop(0, 'rgba(255, 255, 255, 0.10)');
-  grad.addColorStop(0.62, 'rgba(0, 0, 0, 0)');
-  grad.addColorStop(1, 'rgba(0, 0, 0, 0.36)');
+  // Pencahayaan studio lembut di atas meja karpet biliar
+  const grad = ctx.createRadialGradient(512, 256, 70, 512, 256, 590);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+  grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.02)');
+  grad.addColorStop(0.86, 'rgba(0, 0, 0, 0.18)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 1024, 512);
 
-  // Serat kain beludru meja biliar
-  for (let i = 0; i < 36000; i++) {
+  // Serat anyaman kain wol beludru meja biliar yang halus & nyata
+  for (let i = 0; i < 6500; i++) {
     const x = Math.random() * 1024;
     const y = Math.random() * 512;
-    ctx.fillStyle = Math.random() > 0.5 ? highlightHex : 'rgba(0,0,0,0.16)';
-    ctx.globalAlpha = 0.14;
-    ctx.fillRect(x, y, 2, 1);
+    ctx.fillStyle = Math.random() > 0.48 ? highlightHex : 'rgba(0,0,0,0.18)';
+    ctx.globalAlpha = 0.13;
+    ctx.fillRect(x, y, 2.5, 1.2);
   }
   ctx.globalAlpha = 1;
 

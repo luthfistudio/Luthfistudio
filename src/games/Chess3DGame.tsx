@@ -111,11 +111,15 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
   const isTopCameraRef = useRef(false);
   const zoomFactorRef = useRef(1);
   const applyCameraRef = useRef<() => void>(() => {});
+  const flipBoardRef = useRef<boolean>(
+    mySeat !== null && (chessState.activeSeats?.[1] ?? 1) === mySeat
+  );
 
   const clearSelectFnRef = useRef<() => void>(() => {});
   const refreshHighlightFnRef = useRef<() => void>(() => {});
   const syncPiecesFnRef = useRef<() => void>(() => {});
   const optimisticFenRef = useRef<string | null>(null);
+  const optimisticTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     easyModeRef.current = easyMode;
@@ -156,13 +160,26 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     const prevMoveCount = stateRef.current.moveHistory.length;
     const wasOptimistic = optimisticFenRef.current === chessState.fen;
     optimisticFenRef.current = null;
+    if (optimisticTimerRef.current !== null) {
+      window.clearTimeout(optimisticTimerRef.current);
+      optimisticTimerRef.current = null;
+    }
     stateRef.current = chessState;
     chessRef.current = new Chess(chessState.fen);
+    const activeWhiteSeat = chessState.activeSeats?.[0] ?? 0;
+    const activeBlackSeat = chessState.activeSeats?.[1] ?? 1;
+    const nextFlip = mySeat !== null && activeBlackSeat === mySeat;
+    const flipChanged = flipBoardRef.current !== nextFlip;
+    flipBoardRef.current = nextFlip;
+
     setSelectedSquare(null);
     selectedRef.current = null;
     setHintMove(null);
-    if (!wasOptimistic) {
+    if (!wasOptimistic || flipChanged) {
       syncPiecesFnRef.current();
+    }
+    if (flipChanged) {
+      applyCameraRef.current();
     }
     refreshHighlightFnRef.current();
 
@@ -181,7 +198,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
         return () => clearTimeout(t);
       }
     }
-  }, [chessState]);
+  }, [chessState, mySeat]);
 
   useEffect(() => {
     rigRef.current?.applyQuality(graphicsQuality);
@@ -191,12 +208,13 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     const container = mountRef.current;
     if (!container) return;
 
-    const flipBoard = mySeat !== null && mySeat % 2 === 1;
+    const initialBlackSeat = stateRef.current.activeSeats?.[1] ?? 1;
+    flipBoardRef.current = mySeat !== null && initialBlackSeat === mySeat;
     const rig = createStudioScene(container, graphicsQuality, {
       bgColor: 0x06080c,
       fogDensity: 0.04,
       cameraFov: 41,
-      cameraPos: [0, 2.5, flipBoard ? -2.0 : 2.0],
+      cameraPos: [0, 2.5, flipBoardRef.current ? -2.0 : 2.0],
     });
     rigRef.current = rig;
     const { renderer, scene, camera, isSoftwareGl } = rig;
@@ -214,9 +232,10 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     const fitChessCamera = () => {
       const w = Math.max(container.clientWidth, 240);
       const h = Math.max(container.clientHeight, 240);
+      const flip = flipBoardRef.current;
       const dir = isTopCameraRef.current
-        ? new THREE.Vector3(0, 1, flipBoard ? -0.02 : 0.02)
-        : new THREE.Vector3(0, 1.4, flipBoard ? -1.12 : 1.12);
+        ? new THREE.Vector3(0, 1, flip ? -0.02 : 0.02)
+        : new THREE.Vector3(0, 1.4, flip ? -1.12 : 1.12);
       const { pos } = fitOrbitCameraToBoard(
         camera,
         controls.target,
@@ -480,7 +499,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
           // Lencana simbol atas untuk kemudahan identifikasi dari kamera atas
           const cap = new THREE.Mesh(capGeo, capMats[`${piece.color}_${piece.type}`]);
           cap.rotation.x = -Math.PI / 2;
-          if (flipBoard) cap.rotation.z = Math.PI;
+          if (flipBoardRef.current) cap.rotation.z = Math.PI;
           cap.position.y = pieceHeights[piece.type];
           markSquareInteractive(cap, sq);
           pGroup.add(cap);
@@ -510,7 +529,9 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     const updateHighlights = () => {
       const st = stateRef.current;
       const seat = mySeatRef.current;
-      const myColor = seat === null ? null : seat % 2 === 0 ? 'w' : 'b';
+      const whiteSeat = st.activeSeats?.[0] ?? 0;
+      const blackSeat = st.activeSeats?.[1] ?? 1;
+      const myColor = seat === null ? null : seat === whiteSeat ? 'w' : seat === blackSeat ? 'b' : null;
       const canAct = Boolean(myColor && st.activeSeat === seat && st.turn === myColor && !st.isCheckmate && !st.isDraw);
 
       if (st.lastMove) {
@@ -584,7 +605,9 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
       if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 14) return;
       const st = stateRef.current;
       const seat = mySeatRef.current;
-      const myColor = seat === 0 ? 'w' : seat === 1 ? 'b' : null;
+      const whiteSeat = st.activeSeats?.[0] ?? 0;
+      const blackSeat = st.activeSeats?.[1] ?? 1;
+      const myColor = seat === null ? null : seat === whiteSeat ? 'w' : seat === blackSeat ? 'b' : null;
       if (!myColor || st.activeSeat !== seat || st.turn !== myColor || st.isCheckmate || st.isDraw) return;
 
       const rect = renderer.domElement.getBoundingClientRect();
@@ -617,6 +640,18 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
             });
             if (moved) {
               optimisticFenRef.current = chessRef.current.fen();
+              if (optimisticTimerRef.current !== null) {
+                window.clearTimeout(optimisticTimerRef.current);
+              }
+              optimisticTimerRef.current = window.setTimeout(() => {
+                optimisticTimerRef.current = null;
+                if (optimisticFenRef.current) {
+                  optimisticFenRef.current = null;
+                  chessRef.current = new Chess(stateRef.current.fen);
+                  syncPiecesFnRef.current();
+                  refreshHighlightFnRef.current();
+                }
+              }, 1500);
               playWoodTap();
               syncPiecesFromFen();
             }
@@ -714,6 +749,10 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
     return () => {
       disposed = true;
+      if (optimisticTimerRef.current !== null) {
+        window.clearTimeout(optimisticTimerRef.current);
+        optimisticTimerRef.current = null;
+      }
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObs.disconnect();
@@ -753,15 +792,37 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
     };
   }, [mySeat]);
 
-  const myColor = mySeat === null ? 'Penonton' : mySeat % 2 === 0 ? 'Tim Putih' : 'Tim Hitam';
-  const isMyTurn = mySeat !== null && chessState.activeSeat === mySeat && !chessState.isCheckmate && !chessState.isDraw;
-  const pWhite = players.find((p) => p.seatIndex === 0);
-  const pBlack = players.find((p) => p.seatIndex === 1);
+  const whiteSeat = chessState.activeSeats?.[0] ?? 0;
+  const blackSeat = chessState.activeSeats?.[1] ?? 1;
+  const isEliminated =
+    mySeat !== null && Boolean(chessState.tournament?.eliminatedSeats?.includes(mySeat));
+  const myColor =
+    mySeat === null
+      ? 'Penonton'
+      : mySeat === whiteSeat
+        ? 'Tim Putih ♔'
+        : mySeat === blackSeat
+          ? 'Tim Hitam ♚'
+          : isEliminated
+            ? 'Tersingkir (Menonton)'
+            : 'Menunggu Giliran';
+
+  const isMyTurn =
+    mySeat !== null &&
+    chessState.activeSeat === mySeat &&
+    (mySeat === whiteSeat || mySeat === blackSeat) &&
+    !chessState.isCheckmate &&
+    !chessState.isDraw;
+  const pWhite = players.find((p) => p.seatIndex === whiteSeat);
+  const pBlack = players.find((p) => p.seatIndex === blackSeat);
+  const tour = chessState.tournament;
 
   const turnHint = chessState.isCheckmate || chessState.isDraw
     ? chessState.statusMessage
     : !isMyTurn
-      ? 'Menunggu langkah lawan...'
+      ? mySeat !== null && mySeat !== whiteSeat && mySeat !== blackSeat
+        ? `Pertandingan ${tour?.roundName || 'Turnamen'} berlangsung...`
+        : 'Menunggu langkah lawan...'
       : selectedSquare
         ? `Bidak ${selectedSquare.toUpperCase()} dipilih — Sentuh titik hijau untuk melangkah`
         : 'Giliran kamu: klik bidak yang mau digerakkan';
@@ -772,16 +833,21 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
 
       <GameOverlayChrome
         turnHint={turnHint}
-        subInfo={myColor}
+        subInfo={tour ? `${tour.roundName} (${tour.totalPlayers}P) · ${myColor}` : myColor}
         isMyTurn={isMyTurn}
         isFinished={chessState.isCheckmate || chessState.isDraw}
         eventBanner={eventBanner}
         matchupStrip={
           players.length > 0 ? (
             <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-black/55 px-2.5 py-1 text-[10px] text-white shadow">
+              {tour && (
+                <span className="rounded-md bg-amber-500/25 border border-amber-400/40 px-1.5 py-0.5 font-bold text-amber-300">
+                  {tour.roundName}
+                </span>
+              )}
               {[
-                { seat: 0, player: pWhite, team: 'Putih ♔' },
-                { seat: 1, player: pBlack, team: 'Hitam ♚' },
+                { seat: whiteSeat, player: pWhite, team: 'Putih ♔' },
+                { seat: blackSeat, player: pBlack, team: 'Hitam ♚' },
               ].map(({ seat, player, team }) => {
                 if (!player) return null;
                 const isSelf = mySeat === seat;
@@ -796,7 +862,7 @@ export const Chess3DGame: React.FC<Chess3DGameProps> = ({
                       highlightRing={mySeat === null ? 'none' : isSelf ? 'self' : 'enemy'}
                     />
                     <span className={`font-bold ${isSelf ? 'text-emerald-300' : 'text-rose-300'}`}>
-                      {isSelf ? 'KITA' : player.isBot ? 'BOT' : 'MUSUH'}
+                      {isSelf ? 'KITA' : player.isBot ? 'BOT' : player.displayName}
                     </span>
                     <span className="text-white/80">({team})</span>
                   </div>

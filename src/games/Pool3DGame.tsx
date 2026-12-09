@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Palette, RotateCcw, RotateCw, Target } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Palette } from 'lucide-react';
 import * as THREE from 'three';
 import { GraphicsQuality, POOL_CUES, POOL_TABLES, PoolState, RoomPlayer } from '../../shared/gameTypes';
 import { GameOverlayChrome } from '../components/GameOverlayChrome';
@@ -186,8 +186,9 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const stickSliderRef = useRef<HTMLDivElement>(null);
-  const aimDialRef = useRef<HTMLDivElement>(null);
-  const dialNeedleRef = useRef<HTMLDivElement>(null);
+  const sliderMaskRef = useRef<HTMLDivElement>(null);
+  const sliderStickRef = useRef<HTMLDivElement>(null);
+  const sliderPercentRef = useRef<HTMLDivElement>(null);
   const rigRef = useRef<StudioRig | null>(null);
   const stateRef = useRef<PoolState>(poolState);
   const mySeatRef = useRef<number | null>(mySeat);
@@ -197,23 +198,22 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   const applySkinFnRef = useRef<() => void>(() => {});
 
   const [aimAngle, setAimAngle] = useState(0);
-  const [power, setPower] = useState(0.68);
+  const [pullPower, setPullPower] = useState(0);
   const [cuePlacement, setCuePlacement] = useState<{ x: number; z: number }>({ x: -0.56, z: 0 });
   const [isAnimating, setIsAnimating] = useState(false);
   const [eventBanner, setEventBanner] = useState<string | null>(null);
   const [hintBallId, setHintBallId] = useState<number | null>(null);
 
   const aimAngleRef = useRef(aimAngle);
-  const powerRef = useRef(power);
+  const powerRef = useRef(0);
   const cuePlacementRef = useRef(cuePlacement);
   const hintBallIdRef = useRef<number | null>(hintBallId);
   const cueStrikeRef = useRef(0);
   const aimActiveRef = useRef(false);
   const powerDragRef = useRef(false);
-  const aimDialDragRef = useRef(false);
   const nudgeIntervalRef = useRef<number | null>(null);
   const isPortraitTableRef = useRef(false);
-  const lastDialDegRef = useRef<number | null>(null);
+  const dropAnimsRef = useRef<Map<number, { startMs: number; px: number; pz: number }>>(new Map());
 
   useEffect(() => {
     skinRef.current = { cueId, tableId, decalId };
@@ -225,8 +225,8 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   }, [aimAngle]);
 
   useEffect(() => {
-    powerRef.current = power;
-  }, [power]);
+    powerRef.current = pullPower;
+  }, [pullPower]);
 
   useEffect(() => {
     cuePlacementRef.current = cuePlacement;
@@ -248,6 +248,7 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   const animRef = useRef<{
     shotCount: number;
     frames: PoolState['lastAnimationFrames'];
+    startMs: number;
     elapsedSec: number;
     lastAudioIdx: number;
     pairCooldown: Map<string, number>;
@@ -256,6 +257,7 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   }>({
     shotCount: poolState.shotCount,
     frames: [],
+    startMs: 0,
     elapsedSec: 0,
     lastAudioIdx: -1,
     pairCooldown: new Map(),
@@ -299,10 +301,14 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
         setAimAngle(poolState.lastShotAngle);
       }
       aimActiveRef.current = false;
-      cueStrikeRef.current = 0.14;
+      dropAnimsRef.current.clear();
+      if (cueStrikeRef.current <= 0) {
+        cueStrikeRef.current = 0.1;
+      }
       animRef.current = {
         shotCount: poolState.shotCount,
         frames: poolState.lastAnimationFrames,
+        startMs: performance.now(),
         elapsedSec: 0,
         lastAudioIdx: 0,
         pairCooldown: new Map(),
@@ -446,98 +452,201 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
     bed.receiveShadow = true;
     tableGroup.add(bed);
 
-    // Bantalan karet bagian dalam (beveled cushions)
-    const cushionLongGeo = new THREE.BoxGeometry(0.97, 0.034, 0.024);
-    const cushionShortGeo = new THREE.BoxGeometry(0.024, 0.034, 0.97);
-    sceneGeos.push(cushionLongGeo, cushionShortGeo);
-    for (const sx of [-0.555, 0.555]) {
-      for (const sz of [-0.57, 0.57]) {
-        const c = new THREE.Mesh(cushionLongGeo, cushionMat);
-        c.position.set(sx, TABLE_Y + 0.015, sz);
-        c.receiveShadow = true;
-        tableGroup.add(c);
+    // Bantalan karet berlapis kain berpotongan miring (angled pocket jaws persis meja turnamen asli)
+    const makeExtrudedCushion = (pts: Array<[number, number]>, height: number, bevel = 0.003) => {
+      const shape = new THREE.Shape();
+      shape.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0], pts[i][1]);
+      shape.closePath();
+      const g = new THREE.ExtrudeGeometry(shape, {
+        depth: height,
+        bevelEnabled: true,
+        bevelThickness: bevel,
+        bevelSize: bevel,
+        bevelSegments: 2,
+      });
+      g.rotateX(Math.PI / 2);
+      sceneGeos.push(g);
+      return g;
+    };
+
+    const cushH = 0.031;
+    const cushY = TABLE_Y + 0.034;
+    // Note: rotateX(+Math.PI/2) maps shape (x, y) -> world (x, z = +y) and depth -> -y
+    // Bantalan Utara (z = -0.562..-0.588) & Selatan (z = +0.562..+0.588)
+    for (const signZ of [-1, 1]) {
+      for (const sideX of [-1, 1]) {
+        const innerZ = signZ * 0.56;
+        const outerZ = signZ * 0.586;
+        const cornerOuterX = sideX * 1.072;
+        const cornerInnerX = sideX * 1.028;
+        const midInnerX = sideX * 0.062;
+        const midOuterX = sideX * 0.08;
+        const pts: Array<[number, number]> =
+          sideX < 0
+            ? [
+                [cornerOuterX, outerZ],
+                [midOuterX, outerZ],
+                [midInnerX, innerZ],
+                [cornerInnerX, innerZ],
+              ]
+            : [
+                [midOuterX, outerZ],
+                [cornerOuterX, outerZ],
+                [cornerInnerX, innerZ],
+                [midInnerX, innerZ],
+              ];
+        const geo = makeExtrudedCushion(pts, cushH, 0.0025);
+        const mesh = new THREE.Mesh(geo, cushionMat);
+        mesh.position.y = cushY;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        tableGroup.add(mesh);
       }
     }
-    for (const sx of [-1.13, 1.13]) {
-      const c = new THREE.Mesh(cushionShortGeo, cushionMat);
-      c.position.set(sx, TABLE_Y + 0.015, 0);
-      c.receiveShadow = true;
-      tableGroup.add(c);
+
+    // Bantalan Kiri & Kanan (ujung meja dengan sudut mulut lubang 45 derajat)
+    for (const signX of [-1, 1]) {
+      const innerX = signX * 1.12;
+      const outerX = signX * 1.148;
+      const pts: Array<[number, number]> = [
+        [outerX, -0.514],
+        [outerX, 0.514],
+        [innerX, 0.468],
+        [innerX, -0.468],
+      ];
+      const geo = makeExtrudedCushion(pts, cushH, 0.0025);
+      const mesh = new THREE.Mesh(geo, cushionMat);
+      mesh.position.y = cushY;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      tableGroup.add(mesh);
     }
 
-    // Rangka kayu mahoni luar berlapis pernis mengilap
-    const railH = 0.07;
-    const railThick = 0.115;
-    const longRailGeo = new THREE.BoxGeometry(2.49, railH, railThick);
+    // Rangka kayu mahoni luar berlapis pernis mengilap + bibir pemisah
+    const railH = 0.072;
+    const railThick = 0.114;
+    const longRailGeo = new THREE.BoxGeometry(2.495, railH, railThick);
     const shortRailGeo = new THREE.BoxGeometry(railThick, railH, 1.17);
     sceneGeos.push(longRailGeo, shortRailGeo);
 
     const railN = new THREE.Mesh(longRailGeo, woodMat);
-    railN.position.set(0, TABLE_Y + 0.015, -0.628);
+    railN.position.set(0, TABLE_Y + 0.014, -0.635);
     railN.castShadow = true;
     railN.receiveShadow = true;
     tableGroup.add(railN);
 
     const railS = railN.clone();
-    railS.position.z = 0.628;
+    railS.position.z = 0.635;
     tableGroup.add(railS);
 
     const railW = new THREE.Mesh(shortRailGeo, woodMat);
-    railW.position.set(-1.188, TABLE_Y + 0.015, 0);
+    railW.position.set(-1.195, TABLE_Y + 0.014, 0);
     railW.castShadow = true;
     tableGroup.add(railW);
 
     const railE = railW.clone();
-    railE.position.x = 1.188;
+    railE.position.x = 1.195;
     tableGroup.add(railE);
 
-    // Plat sudut logam krom/emas membulat & jembatan lubang tengah sesuai foto meja biliar pro
-    const cornerArmGeo = new THREE.BoxGeometry(0.17, 0.074, 0.125);
-    const cornerArmSideGeo = new THREE.BoxGeometry(0.125, 0.074, 0.17);
-    const cornerCapGeo = new THREE.CylinderGeometry(0.068, 0.068, 0.075, 24);
-    const midBridgeGeo = new THREE.BoxGeometry(0.15, 0.074, 0.125);
-    sceneGeos.push(cornerArmGeo, cornerArmSideGeo, cornerCapGeo, midBridgeGeo);
+    // Plat Sudut Logam Krom Memeluk Lubang & Pelat Tengah Meja (persis foto referensi)
+    const buildCornerCastingGeo = () => {
+      const s = new THREE.Shape();
+      // Sudut kanan-bawah template di ruang lokal relatif ke pusat lubang sudut
+      s.moveTo(-0.118, 0.056);
+      s.lineTo(0.032, 0.056);
+      s.quadraticCurveTo(0.068, 0.056, 0.068, 0.018);
+      s.lineTo(0.068, -0.118);
+      s.lineTo(-0.004, -0.118);
+      s.lineTo(-0.004, -0.022);
+      s.absarc(-0.022, -0.022, 0.056, 0, Math.PI * 0.5, false);
+      s.lineTo(-0.118, -0.004);
+      s.closePath();
+      const g = new THREE.ExtrudeGeometry(s, {
+        depth: 0.076,
+        bevelEnabled: true,
+        bevelThickness: 0.0045,
+        bevelSize: 0.0045,
+        bevelSegments: 3,
+      });
+      g.rotateX(Math.PI / 2);
+      sceneGeos.push(g);
+      return g;
+    };
+
+    const buildMidCastingGeo = () => {
+      const s = new THREE.Shape();
+      s.moveTo(-0.088, -0.004);
+      s.lineTo(-0.088, 0.062);
+      s.quadraticCurveTo(0, 0.078, 0.088, 0.062);
+      s.lineTo(0.088, -0.004);
+      s.lineTo(0.054, -0.004);
+      s.absarc(0, 0.004, 0.054, 0, Math.PI, false);
+      s.lineTo(-0.088, -0.004);
+      s.closePath();
+      const g = new THREE.ExtrudeGeometry(s, {
+        depth: 0.076,
+        bevelEnabled: true,
+        bevelThickness: 0.0045,
+        bevelSize: 0.0045,
+        bevelSegments: 3,
+      });
+      g.rotateX(Math.PI / 2);
+      sceneGeos.push(g);
+      return g;
+    };
+
+    const cornerCastingGeo = buildCornerCastingGeo();
+    const midCastingGeo = buildMidCastingGeo();
 
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        const armH = new THREE.Mesh(cornerArmGeo, pocketTrimMat);
-        armH.position.set(sx * 1.155, TABLE_Y + 0.016, sz * 0.622);
-        tableGroup.add(armH);
-
-        const armV = new THREE.Mesh(cornerArmSideGeo, pocketTrimMat);
-        armV.position.set(sx * 1.182, TABLE_Y + 0.016, sz * 0.595);
-        tableGroup.add(armV);
-
-        const cap = new THREE.Mesh(cornerCapGeo, pocketTrimMat);
-        cap.position.set(sx * 1.182, TABLE_Y + 0.016, sz * 0.622);
-        tableGroup.add(cap);
+        const cast = new THREE.Mesh(cornerCastingGeo, pocketTrimMat);
+        cast.position.set(sx * 1.132, TABLE_Y + 0.054, sz * 0.576);
+        cast.scale.set(sx, 1, sz);
+        cast.castShadow = true;
+        tableGroup.add(cast);
       }
     }
-    for (const sz of [-0.628, 0.628]) {
-      const bridge = new THREE.Mesh(midBridgeGeo, pocketTrimMat);
-      bridge.position.set(0, TABLE_Y + 0.016, sz);
-      tableGroup.add(bridge);
+    for (const sz of [-1, 1]) {
+      const midCast = new THREE.Mesh(midCastingGeo, pocketTrimMat);
+      midCast.position.set(0, TABLE_Y + 0.054, sz * 0.582);
+      midCast.scale.set(1, 1, sz);
+      midCast.castShadow = true;
+      tableGroup.add(midCast);
     }
 
-    // 18 Titik berlian bercahaya hangat di sepanjang rel kayu
-    const sightGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.005, 12);
+    // 18 Titik berlian mutiara berbentuk belah ketupat flush di sepanjang rel kayu
+    const diamondShape = new THREE.Shape();
+    diamondShape.moveTo(0, -0.011);
+    diamondShape.lineTo(0.0075, 0);
+    diamondShape.lineTo(0, 0.011);
+    diamondShape.lineTo(-0.0075, 0);
+    diamondShape.closePath();
+    const sightGeo = new THREE.ExtrudeGeometry(diamondShape, {
+      depth: 0.003,
+      bevelEnabled: false,
+    });
+    sightGeo.rotateX(Math.PI / 2);
     sceneGeos.push(sightGeo);
+
     for (const sx of [-0.84, -0.56, -0.28, 0.28, 0.56, 0.84]) {
-      for (const sz of [-0.628, 0.628]) {
+      for (const sz of [-0.635, 0.635]) {
         const dot = new THREE.Mesh(sightGeo, pearlGlowMat);
         dot.position.set(sx, TABLE_Y + 0.052, sz);
         tableGroup.add(dot);
       }
     }
     for (const sz of [-0.28, 0, 0.28]) {
-      for (const sx of [-1.188, 1.188]) {
+      for (const sx of [-1.195, 1.195]) {
         const dot = new THREE.Mesh(sightGeo, pearlGlowMat);
+        dot.rotation.y = Math.PI / 2;
         dot.position.set(sx, TABLE_Y + 0.052, sz);
         tableGroup.add(dot);
       }
     }
 
-    const apronGeo = new THREE.BoxGeometry(2.42, 0.14, 1.29);
+    const apronGeo = new THREE.BoxGeometry(2.43, 0.14, 1.3);
     const legGeo = new THREE.CylinderGeometry(0.055, 0.038, TABLE_Y - 0.12, 16);
     sceneGeos.push(apronGeo, legGeo);
 
@@ -552,22 +661,36 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
       tableGroup.add(leg);
     }
 
-    // 6 Lubang meja dengan ring logam tebal
-    const pocketCoords: Array<[number, number]> = [
-      [-1.11, -0.55], [0, -0.57], [1.11, -0.55],
-      [-1.11, 0.55], [0, 0.57], [1.11, 0.55],
+    // 6 Lubang meja cekung hitam pekat dengan bibir kulit gelap persis foto referensi
+    const pocketCoords: Array<[number, number, boolean]> = [
+      [-1.11, -0.554, true],
+      [0, -0.578, false],
+      [1.11, -0.554, true],
+      [-1.11, 0.554, true],
+      [0, 0.578, false],
+      [1.11, 0.554, true],
     ];
-    const pocketGeo = new THREE.CylinderGeometry(0.056, 0.05, 0.028, 28);
-    const collarGeo = new THREE.TorusGeometry(0.058, 0.01, 14, 32);
-    sceneGeos.push(pocketGeo, collarGeo);
-    for (const [px, pz] of pocketCoords) {
-      const pMesh = new THREE.Mesh(pocketGeo, pocketMat);
-      pMesh.position.set(px, TABLE_Y - 0.004, pz);
+    const pocketWellMat = new THREE.MeshStandardMaterial({ color: 0x020203, roughness: 0.98 });
+    const pocketLeatherMat = new THREE.MeshStandardMaterial({ color: 0x161215, roughness: 0.72, metalness: 0.08 });
+    const cornerHoleGeo = new THREE.CylinderGeometry(0.057, 0.044, 0.038, 32);
+    const sideHoleGeo = new THREE.CylinderGeometry(0.052, 0.04, 0.038, 32);
+    const cornerRimGeo = new THREE.TorusGeometry(0.059, 0.0085, 12, 32);
+    const sideRimGeo = new THREE.TorusGeometry(0.054, 0.008, 12, 32);
+    sceneGeos.push(cornerHoleGeo, sideHoleGeo, cornerRimGeo, sideRimGeo);
+
+    for (const [px, pz, isCorner] of pocketCoords) {
+      const pMesh = new THREE.Mesh(isCorner ? cornerHoleGeo : sideHoleGeo, pocketMat);
+      pMesh.position.set(px, TABLE_Y - 0.011, pz);
       tableGroup.add(pMesh);
 
-      const collar = new THREE.Mesh(collarGeo, pocketTrimMat);
+      const well = new THREE.Mesh(isCorner ? cornerHoleGeo : sideHoleGeo, pocketWellMat);
+      well.scale.set(0.86, 1.1, 0.86);
+      well.position.set(px, TABLE_Y - 0.016, pz);
+      tableGroup.add(well);
+
+      const collar = new THREE.Mesh(isCorner ? cornerRimGeo : sideRimGeo, pocketLeatherMat);
       collar.rotation.x = Math.PI / 2;
-      collar.position.set(px, TABLE_Y + 0.01, pz);
+      collar.position.set(px, TABLE_Y + 0.004, pz);
       tableGroup.add(collar);
     }
 
@@ -598,7 +721,7 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
     scene.add(tableGroup);
 
     // 16 Bola Biliar halus + bayangan kontak lembut + bola mini yang berbaris di rel kanan saat masuk lubang
-    const ballGeo = new THREE.SphereGeometry(BALL_R, 40, 28);
+    const ballGeo = new THREE.SphereGeometry(BALL_R, 28, 20);
     const shadowTex = createContactShadowTexture();
     const shadowGeo = new THREE.PlaneGeometry(BALL_R * 2.55, BALL_R * 2.55);
     const shadowMat = new THREE.MeshBasicMaterial({
@@ -927,13 +1050,13 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
       const poll = () => {
         if (disposed) return;
         const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-        if (status === gl.UNSIGNALED) frameId = window.setTimeout(poll, 4);
+        if (status === gl.UNSIGNALED) frameId = window.setTimeout(poll, 2);
         else {
           if (sync) gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 16);
+          frameId = requestAnimationFrame(cb);
         }
       };
-      frameId = window.setTimeout(poll, 4);
+      frameId = requestAnimationFrame(poll);
     };
 
     const tick = () => {
@@ -945,14 +1068,14 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
       let frameB = st.balls;
       let alpha = 0;
 
-      // Interpolasi 60fps mulus tanpa jeda henti di akhir tembakan + deteksi audio presisi
+      // Interpolasi 60fps berbasis waktu nyata (performance.now) agar bola tidak pernah melambat/macet saat FPS turun
       if (animRef.current.playing) {
         const frames = animRef.current.frames;
         if (frames.length <= 1) {
           animRef.current.playing = false;
           setIsAnimating(false);
         } else {
-          animRef.current.elapsedSec += dt;
+          animRef.current.elapsedSec = Math.max(0, (performance.now() - animRef.current.startMs) / 1000);
           const fIdx = animRef.current.elapsedSec * 60;
           const lastIdx = frames.length - 1;
           const clampedIdx = Math.min(lastIdx, Math.max(0, fIdx));
@@ -976,6 +1099,24 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
                 const pb = prevF[i];
                 if (pb && !pb.pocketed && cb.pocketed) {
                   playPoolPocket();
+                  if (!dropAnimsRef.current.has(cb.id)) {
+                    let nearPx = pb.x;
+                    let nearPz = pb.z;
+                    let bestD = Infinity;
+                    for (const [px, pz] of pocketCoords) {
+                      const d = Math.hypot(pb.x - px, pb.z - pz);
+                      if (d < bestD) {
+                        bestD = d;
+                        nearPx = px;
+                        nearPz = pz;
+                      }
+                    }
+                    dropAnimsRef.current.set(cb.id, {
+                      startMs: performance.now(),
+                      px: nearPx,
+                      pz: nearPz,
+                    });
+                  }
                 }
 
                 if (prev2F && !cb.pocketed && pb && !pb.pocketed && !prev2F[i]?.pocketed) {
@@ -1063,8 +1204,9 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
           ? frameA.filter((b) => b.id >= 1 && b.id <= 9 && !b.pocketed).sort((a, b) => a.id - b.id)[0]?.id ?? null
           : null;
 
-      // Sembunyikan bola yang sudah masuk lubang dari meja, dan tampilkan di rel kembalian kanan meja
+      // Sembunyikan bola yang masuk lubang dengan animasi jatuh mulus lalu tampilkan di rel kembalian kanan
       let returnSlot = 0;
+      const nowPerf = performance.now();
       for (let id = 0; id <= 15; id++) {
         const mesh = ballMeshes.get(id);
         const sh = ballShadows.get(id);
@@ -1073,8 +1215,22 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
         if (!mesh || !sh) continue;
         const ba = frameA.find((b) => b.id === id);
         if (!ba || ba.pocketed) {
-          mesh.visible = false;
-          sh.visible = false;
+          const drop = dropAnimsRef.current.get(id);
+          const dropElapsed = drop ? (nowPerf - drop.startMs) / 145 : 99;
+          if (drop && dropElapsed < 1) {
+            mesh.visible = true;
+            mesh.scale.setScalar(1 - dropElapsed * 0.42);
+            mesh.position.set(
+              mesh.position.x + (drop.px - mesh.position.x) * 0.35,
+              BALL_Y - dropElapsed * 0.038,
+              mesh.position.z + (drop.pz - mesh.position.z) * 0.35
+            );
+            sh.visible = false;
+          } else {
+            mesh.visible = false;
+            mesh.scale.setScalar(1);
+            sh.visible = false;
+          }
           if (oRing) oRing.mesh.visible = false;
           if (retMesh && ba && ba.pocketed && id >= 1) {
             retMesh.visible = true;
@@ -1086,6 +1242,7 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
           continue;
         }
         if (retMesh) retMesh.visible = false;
+        mesh.scale.setScalar(1);
         const bb = frameB.find((b) => b.id === id) || ba;
 
         mesh.visible = true;
@@ -1115,13 +1272,6 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
       const isTurnNow = mySeatRef.current !== null && st.currentSeat === mySeatRef.current && st.winnerSeat === null;
       const showCue = !animRef.current.playing && st.winnerSeat === null && cueMesh && cueMesh.visible && isTurnNow;
       const showAimGuides = Boolean(showCue && aimActiveRef.current);
-
-      const screenAng = isPortraitTableRef.current ? aimAngleRef.current - Math.PI / 2 : aimAngleRef.current;
-      const dialDeg = Math.round(((screenAng * 180) / Math.PI) * 10) / 10;
-      if (dialNeedleRef.current && lastDialDegRef.current !== dialDeg) {
-        lastDialDegRef.current = dialDeg;
-        dialNeedleRef.current.style.transform = `rotate(${dialDeg}deg)`;
-      }
 
       let highlightId = hintBallIdRef.current;
       if (highlightId === null && showAimGuides && easyModeRef.current) {
@@ -1251,6 +1401,8 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
       bumperMat.dispose();
       pearlGlowMat.dispose();
       pocketMat.dispose();
+      pocketWellMat.dispose();
+      pocketLeatherMat.dispose();
       floorMat.dispose();
       sceneGeos.forEach((g) => g.dispose());
       ballGeo.dispose();
@@ -1277,11 +1429,19 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   const isMyTurn = mySeat !== null && poolState.currentSeat === mySeat && poolState.winnerSeat === null;
 
   useEffect(() => {
-    return () => {
+    const clearAllDrags = () => {
+      powerDragRef.current = false;
       if (nudgeIntervalRef.current !== null) {
         window.clearInterval(nudgeIntervalRef.current);
         nudgeIntervalRef.current = null;
       }
+    };
+    window.addEventListener('blur', clearAllDrags);
+    window.addEventListener('pointerup', clearAllDrags);
+    return () => {
+      clearAllDrags();
+      window.removeEventListener('blur', clearAllDrags);
+      window.removeEventListener('pointerup', clearAllDrags);
     };
   }, []);
 
@@ -1297,6 +1457,15 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
     if (!isMyTurn || isAnimating) return;
     aimActiveRef.current = true;
     aimAngleRef.current += deltaRad;
+    setAimAngle(aimAngleRef.current);
+  };
+
+  const aimCardinalScreen = (screenTheta: number) => {
+    if (!isMyTurn || isAnimating) return;
+    const worldAngle = isPortraitTableRef.current ? Math.PI / 2 + screenTheta : screenTheta;
+    aimActiveRef.current = true;
+    aimAngleRef.current = worldAngle;
+    setAimAngle(worldAngle);
   };
 
   const startNudgeHold = (deltaRad: number) => {
@@ -1304,45 +1473,48 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
     stopNudgeHold();
     nudgeAim(deltaRad);
     nudgeIntervalRef.current = window.setInterval(() => {
-      nudgeAim(deltaRad * 0.65);
+      if (!aimActiveRef.current) aimActiveRef.current = true;
+      aimAngleRef.current += deltaRad * 0.65;
     }, 32);
   };
 
-  const updateAimFromDialPointer = (clientX: number, clientY: number) => {
-    const el = aimDialRef.current;
-    if (!el || !isMyTurn || isAnimating) return;
-    const rect = el.getBoundingClientRect();
-    const dx = clientX - (rect.left + rect.width / 2);
-    const dy = clientY - (rect.top + rect.height / 2);
-    if (Math.hypot(dx, dy) < 4) return;
-    const screenTheta = Math.atan2(dy, dx);
-    const worldAngle = isPortraitTableRef.current ? Math.PI / 2 + screenTheta : screenTheta;
-    aimActiveRef.current = true;
-    aimAngleRef.current = worldAngle;
+  const updateSliderVisualDom = (val: number) => {
+    powerRef.current = val;
+    if (sliderMaskRef.current) {
+      sliderMaskRef.current.style.height = `${(1 - val) * 100}%`;
+    }
+    if (sliderStickRef.current) {
+      sliderStickRef.current.style.transform = `translateY(${val * 34}%)`;
+    }
+    if (sliderPercentRef.current) {
+      sliderPercentRef.current.textContent = val > 0.04 ? `${Math.round(val * 100)}%` : 'GESER';
+    }
   };
 
-  const fireShot = (chosenPower = powerRef.current) => {
+  const fireShot = (chosenPower: number) => {
     if (!isMyTurn || isAnimating) return;
+    const clamped = Math.max(0.16, Math.min(1, chosenPower));
     aimActiveRef.current = false;
     cueStrikeRef.current = 0.14;
+    updateSliderVisualDom(0);
+    setPullPower(0);
     onAction({
       type: 'shot',
       angle: aimAngleRef.current,
-      power: chosenPower,
+      power: clamped,
       cuePos: poolState.ballInHand ? cuePlacementRef.current : undefined,
     });
   };
 
-  /** Menggeser kekuatan stik dari kontrol vertikal di sisi kiri tanpa menyebabkan jeda render */
+  /** Menggeser stik ke bawah untuk menarik kekuatan, lalu otomatis lepas tembak saat dilepas. */
   const updatePowerFromPointer = (clientY: number): number => {
     const el = stickSliderRef.current;
     if (!el || !isMyTurn || isAnimating) return powerRef.current;
     const rect = el.getBoundingClientRect();
     const ratio = (clientY - rect.top) / Math.max(rect.height, 1);
-    const clamped = Number(Math.max(0.18, Math.min(1, ratio)).toFixed(2));
+    const clamped = Number(Math.max(0, Math.min(1, ratio)).toFixed(3));
     aimActiveRef.current = true;
-    powerRef.current = clamped;
-    setPower(clamped);
+    updateSliderVisualDom(clamped);
     return clamped;
   };
 
@@ -1362,7 +1534,6 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
   const myGroupIds = myGroup === 'stripes' ? [9, 10, 11, 12, 13, 14, 15] : [1, 2, 3, 4, 5, 6, 7];
   const enemyGroupIds = enemyGroup === 'solids' ? [1, 2, 3, 4, 5, 6, 7] : [9, 10, 11, 12, 13, 14, 15];
   const myGroupCleared = myGroup !== null && myGroupIds.every((id) => isBallPocketed(id));
-  const enemyGroupCleared = enemyGroup !== null && enemyGroupIds.every((id) => isBallPocketed(id));
   const myRemainingCount = myGroupIds.filter((id) => !isBallPocketed(id)).length;
   const enemyRemainingCount = enemyGroupIds.filter((id) => !isBallPocketed(id)).length;
 
@@ -1370,11 +1541,7 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
     poolState.mode === '9ball'
       ? '9 BALL'
       : poolState.mode === 'tournament'
-        ? poolState.tournament?.round === 'final'
-          ? 'FINAL'
-          : poolState.tournament?.round === 'semifinal_2'
-            ? 'SEMI 2'
-            : 'SEMI 1'
+        ? poolState.tournament?.roundName || 'TURNAMEN'
         : '8 BALL';
 
   const lowestNine =
@@ -1392,23 +1559,25 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
           ? `${activeTurnPlayer.displayName} membidik...`
           : 'Giliran lawan...'
         : poolState.ballInHand
-          ? 'Geser bola putih, arahkan, lalu TEMBAK'
+          ? 'Geser bola putih, arahkan panah, tarik & lepas stik'
           : lowestNine
-            ? `Target Bola #${lowestNine} — Bidik lalu TEMBAK`
+            ? `Target Bola #${lowestNine} — Tarik & lepas stik kiri`
             : myGroupCleared
               ? 'Masukkan Bola #8 (Hitam)'
-              : 'Bidik bola Hijau (KITA) lalu TEMBAK';
+              : 'Bidik dengan panah lalu tarik & lepas stik kiri';
 
   const equippedCue = POOL_CUES.find((c) => c.id === cueId) || POOL_CUES[0];
 
   return (
     <div className="relative flex h-full w-full flex-row overflow-hidden bg-[#05070b]">
-      {/* Panel Sisi Kiri Khusus (Bar Sisa Bola KITA vs MUSUH + Pengarah Stik + Kontrol Tembak) */}
-      <aside className="z-20 flex w-[94px] sm:w-[120px] shrink-0 flex-col justify-between gap-1.5 border-r border-white/10 bg-[#0b1120] p-1.5 text-white overflow-y-auto">
-        {/* Bagian Atas: Bar Sisa Bola Berwarna (Otomatis Berkurang Saat Masuk Lubang) */}
-        <div className="flex flex-col gap-1">
+      {/* Panel Sisi Kiri: Sisa Bola + Pengarah Tanda Panah Saja + Stik Tarik-Lepas Panjang */}
+      <aside className="z-20 flex w-[92px] sm:w-[116px] shrink-0 flex-col justify-between gap-1.5 border-r border-white/10 bg-[#0b1120] p-1.5 text-white overflow-y-auto">
+        {/* Bagian Atas: Mode & Sisa Bola KITA vs MUSUH */}
+        <div className="flex flex-col gap-1 shrink-0">
           <div className="rounded-lg border border-amber-300/35 bg-gradient-to-r from-[#7e22ce]/85 to-[#581c87]/90 px-1 py-0.5 text-center">
-            <div className="text-[8px] sm:text-[9px] font-black tracking-wider text-amber-200">{modeLabel}</div>
+            <div className="text-[8px] sm:text-[9px] font-black tracking-wider text-amber-200 truncate">
+              {modeLabel}
+            </div>
             {poolState.potAmount > 0 && (
               <div className="text-[8px] font-bold text-white font-mono-num">
                 {poolState.potAmount.toLocaleString('id-ID')}
@@ -1519,85 +1688,66 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
           )}
         </div>
 
-        {/* Bagian Tengah Kiri: Pengarah Stik 360° + Putar Halus Kiri/Kanan */}
-        <div className="flex flex-col items-center gap-1 rounded-xl border border-cyan-400/25 bg-[#121a2f] p-1.5">
-          <div className="text-[8px] font-black tracking-wider text-cyan-300">ARAH STIK</div>
-          <div
-            ref={aimDialRef}
-            onPointerDown={(e) => {
-              if (!isMyTurn || isAnimating) return;
-              aimDialDragRef.current = true;
-              e.currentTarget.setPointerCapture?.(e.pointerId);
-              updateAimFromDialPointer(e.clientX, e.clientY);
-            }}
-            onPointerMove={(e) => {
-              if (!aimDialDragRef.current && e.buttons !== 1) return;
-              updateAimFromDialPointer(e.clientX, e.clientY);
-            }}
-            onPointerUp={(e) => {
-              if (aimDialDragRef.current) {
-                aimDialDragRef.current = false;
-                setAimAngle(aimAngleRef.current);
-                try {
-                  e.currentTarget.releasePointerCapture?.(e.pointerId);
-                } catch {
-                  // abaikan
-                }
-              }
-            }}
-            onPointerCancel={() => {
-              aimDialDragRef.current = false;
-            }}
-            title="Putar lingkaran ini untuk mengarahkan stik"
-            className={`relative flex h-14 w-14 sm:h-16 sm:w-16 items-center justify-center rounded-full border-2 border-cyan-400/55 bg-[#070b14] shadow-inner touch-none ${
-              isMyTurn && !isAnimating ? 'cursor-grab active:cursor-grabbing' : 'opacity-45 cursor-not-allowed'
-            }`}
-          >
-            <div className="pointer-events-none absolute inset-x-2 top-1/2 h-px bg-white/10" />
-            <div className="pointer-events-none absolute inset-y-2 left-1/2 w-px bg-white/10" />
-            <div
-              ref={dialNeedleRef}
-              className="pointer-events-none absolute inset-0 flex items-center justify-center"
-            >
-              <div className="flex w-full items-center justify-end pr-1">
-                <div className="h-1 w-5 sm:w-6 rounded-full bg-gradient-to-r from-amber-500 via-white to-cyan-300 shadow-[0_0_6px_rgba(34,211,238,0.85)]" />
-              </div>
-            </div>
-            <div className="pointer-events-none relative z-10 h-2.5 w-2.5 rounded-full border border-slate-900 bg-white shadow" />
-          </div>
-
-          <div className="flex w-full items-center justify-between gap-1">
+        {/* Bagian Tengah Kiri: Tombol Pengarah Stik Tanda Panah Saja */}
+        <div className="shrink-0 rounded-xl border border-cyan-400/25 bg-[#121a2f] p-1">
+          <div className="grid w-full grid-cols-3 gap-1">
+            <div />
             <button
               type="button"
               disabled={!isMyTurn || isAnimating}
-              onPointerDown={() => startNudgeHold(-0.02)}
-              onPointerUp={stopNudgeHold}
-              onPointerLeave={stopNudgeHold}
-              onPointerCancel={stopNudgeHold}
-              title="Putar bidikan ke kiri (halus)"
-              className="flex h-7 flex-1 items-center justify-center rounded-lg border border-white/20 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/30 disabled:opacity-35"
+              onClick={() => aimCardinalScreen(-Math.PI / 2)}
+              aria-label="Panah atas"
+              className="flex h-8 items-center justify-center rounded-lg border border-cyan-400/35 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/35 disabled:opacity-35"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <ArrowUp className="h-4 w-4" />
             </button>
+            <div />
+
             <button
               type="button"
               disabled={!isMyTurn || isAnimating}
-              onPointerDown={() => startNudgeHold(0.02)}
+              onPointerDown={() => startNudgeHold(-0.025)}
               onPointerUp={stopNudgeHold}
               onPointerLeave={stopNudgeHold}
               onPointerCancel={stopNudgeHold}
-              title="Putar bidikan ke kanan (halus)"
-              className="flex h-7 flex-1 items-center justify-center rounded-lg border border-white/20 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/30 disabled:opacity-35"
+              aria-label="Panah kiri"
+              className="flex h-8 items-center justify-center rounded-lg border border-white/20 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/35 disabled:opacity-35"
             >
-              <RotateCw className="h-3.5 w-3.5" />
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              disabled={!isMyTurn || isAnimating}
+              onClick={() => aimCardinalScreen(Math.PI / 2)}
+              aria-label="Panah bawah"
+              className="flex h-8 items-center justify-center rounded-lg border border-white/20 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/35 disabled:opacity-35"
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              disabled={!isMyTurn || isAnimating}
+              onPointerDown={() => startNudgeHold(0.025)}
+              onPointerUp={stopNudgeHold}
+              onPointerLeave={stopNudgeHold}
+              onPointerCancel={stopNudgeHold}
+              aria-label="Panah kanan"
+              className="flex h-8 items-center justify-center rounded-lg border border-white/20 bg-[#1e293b] text-cyan-200 hover:border-cyan-400 active:bg-cyan-600/35 disabled:opacity-35"
+            >
+              <ArrowRight className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Bagian Bawah Kiri: Tarikan Tenaga Stik + Ganti Stik + Tombol TEMBAK */}
-        <div className="flex flex-col items-center gap-1 rounded-xl border border-white/12 bg-[#121a2f] p-1.5">
-          <div className="text-[9px] font-extrabold tracking-wide text-amber-300 font-mono-num">
-            {Math.round(power * 100)}%
+        {/* Bagian Bawah Kiri: Tombol Stik Tarik-Lepas Panjang (Cukup Geser ke Bawah & Lepas untuk Menembak) */}
+        <div className="flex flex-1 min-h-[195px] flex-col items-center gap-1.5 rounded-xl border border-white/15 bg-[#121a2f] p-1.5">
+          <div
+            ref={sliderPercentRef}
+            className="text-[9px] font-black tracking-wide text-amber-300 font-mono-num"
+          >
+            {pullPower > 0.04 ? `${Math.round(pullPower * 100)}%` : 'GESER'}
           </div>
 
           <div
@@ -1613,61 +1763,64 @@ export const Pool3DGame: React.FC<Pool3DGameProps> = ({
               updatePowerFromPointer(e.clientY);
             }}
             onPointerUp={(e) => {
-              powerDragRef.current = false;
-              try {
-                e.currentTarget.releasePointerCapture?.(e.pointerId);
-              } catch {
-                // abaikan
+              if (powerDragRef.current) {
+                powerDragRef.current = false;
+                try {
+                  e.currentTarget.releasePointerCapture?.(e.pointerId);
+                } catch {
+                  // abaikan
+                }
+                const releasedPower = powerRef.current;
+                if (releasedPower >= 0.12) {
+                  fireShot(releasedPower);
+                } else {
+                  updateSliderVisualDom(0);
+                  setPullPower(0);
+                }
               }
             }}
             onPointerCancel={() => {
               powerDragRef.current = false;
+              updateSliderVisualDom(0);
+              setPullPower(0);
             }}
-            className="relative h-20 sm:h-24 w-9 rounded-full border-2 border-white/30 bg-gradient-to-b from-[#22c55e] via-[#eab308] to-[#dc2626] touch-none cursor-ns-resize overflow-hidden flex justify-center shadow-inner"
-            title="Geser stik ke bawah untuk mengatur tenaga tembakan"
+            className={`relative flex-1 min-h-[155px] w-11 rounded-full border-2 border-white/35 bg-gradient-to-b from-[#22c55e] via-[#eab308] to-[#dc2626] touch-none overflow-hidden flex justify-center shadow-[inset_0_2px_10px_rgba(0,0,0,0.65)] ${
+              isMyTurn && !isAnimating ? 'cursor-ns-resize' : 'opacity-45 cursor-not-allowed'
+            }`}
+            title="Geser stik ke bawah lalu lepas untuk menembak"
           >
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/55"
-              style={{ height: `${(1 - power) * 100}%` }}
+              ref={sliderMaskRef}
+              className="pointer-events-none absolute inset-x-0 bottom-0 bg-black/58"
+              style={{ height: '100%' }}
             />
             <div
-              className="relative z-10 flex w-2 flex-col items-center drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]"
+              ref={sliderStickRef}
+              className="pointer-events-none relative z-10 flex w-2.5 flex-col items-center drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)]"
               style={{
-                height: '76%',
-                transform: `translateY(${power * 24}%)`,
+                height: '66%',
+                transform: 'translateY(0%)',
               }}
             >
-              <div className="h-1 w-1 rounded-t-full" style={{ backgroundColor: equippedCue.tipHex }} />
-              <div className="h-1.5 w-1 bg-white" />
-              <div className="w-1 flex-1" style={{ backgroundColor: equippedCue.shaftHex }} />
-              <div className="h-1 w-1.5" style={{ backgroundColor: equippedCue.ringHex }} />
-              <div className="h-7 w-1.5 rounded-b-sm" style={{ backgroundColor: equippedCue.buttHex }} />
+              <div className="h-1.5 w-1.5 rounded-t-full" style={{ backgroundColor: equippedCue.tipHex }} />
+              <div className="h-2 w-1.5 bg-white" />
+              <div className="w-1.5 flex-1" style={{ backgroundColor: equippedCue.shaftHex }} />
+              <div className="h-1.5 w-2" style={{ backgroundColor: equippedCue.ringHex }} />
+              <div className="h-12 w-2 rounded-b-sm" style={{ backgroundColor: equippedCue.buttHex }} />
             </div>
           </div>
 
-          <div className="flex w-full flex-col items-center gap-1">
-            {onOpenShop && (
-              <button
-                type="button"
-                onClick={onOpenShop}
-                title="Pilih Stik & Meja Biliar"
-                className="flex h-8 w-full items-center justify-center gap-1 rounded-lg border border-white/25 bg-[#1e293b] text-[9px] font-bold text-amber-300 hover:border-amber-400 transition-colors"
-              >
-                <Palette className="h-3.5 w-3.5" />
-                <span>Stik</span>
-              </button>
-            )}
-
+          {onOpenShop && (
             <button
               type="button"
-              onClick={() => fireShot(powerRef.current)}
-              disabled={!isMyTurn || isAnimating}
-              className="flex min-h-[40px] w-full flex-col items-center justify-center gap-0.5 rounded-xl border border-amber-300/60 bg-amber-500 px-1 py-1 text-[9px] font-black text-black hover:bg-amber-400 disabled:opacity-35 transition-colors"
+              onClick={onOpenShop}
+              title="Pilih Stik & Meja Biliar"
+              className="flex h-7 w-full shrink-0 items-center justify-center gap-1 rounded-lg border border-white/25 bg-[#1e293b] text-[9px] font-bold text-amber-300 hover:border-amber-400 transition-colors"
             >
-              <Target className="h-3.5 w-3.5" />
-              <span>{isAnimating ? 'Jalan' : 'TEMBAK'}</span>
+              <Palette className="h-3.5 w-3.5" />
+              <span>Stik</span>
             </button>
-          </div>
+          )}
         </div>
       </aside>
 

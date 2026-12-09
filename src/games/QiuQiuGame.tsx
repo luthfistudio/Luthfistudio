@@ -211,14 +211,14 @@ export const QiuQiuGame: React.FC<QiuQiuGameProps> = ({
           return (
             <div
               key={op.seat}
-              className={`flex items-center justify-between gap-2 rounded-2xl border px-2.5 py-2 backdrop-blur-sm transition-colors ${
+              className={`flex items-center justify-between gap-2 rounded-2xl border px-2.5 py-2 transition-colors ${
                 isWinner
-                  ? 'border-amber-400 bg-amber-950/65 ring-1 ring-amber-400'
+                  ? 'border-amber-400 bg-amber-950/80 ring-1 ring-amber-400'
                   : isCurrent
-                    ? 'border-rose-400/80 bg-rose-950/60'
+                    ? 'border-rose-400/80 bg-rose-950/75'
                     : op.folded
-                      ? 'border-white/5 bg-black/30 opacity-55'
-                      : 'border-white/10 bg-black/45'
+                      ? 'border-white/5 bg-black/45 opacity-55'
+                      : 'border-white/10 bg-black/65'
               }`}
             >
               <div className="flex items-center gap-2 min-w-0">

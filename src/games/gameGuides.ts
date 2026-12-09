@@ -31,7 +31,7 @@ export const GAME_GUIDES: Record<GameType, GameGuideSpec> = {
     ],
   },
   ludo: {
-    title: 'Cara Main Ludo 3D',
+    title: 'Cara Main Ludo 3D (2, 3, atau 4 Pemain)',
     rules: [
       'Tekan tombol LEMPAR DADU di bagian bawah saat giliran Anda.',
       'Angka 6 memungkinkan Anda mengeluarkan pion baru dari markas dan melempar lagi.',
@@ -51,7 +51,7 @@ export const GAME_GUIDES: Record<GameType, GameGuideSpec> = {
     ],
   },
   snakes: {
-    title: 'Cara Main Ular Tangga 3D',
+    title: 'Cara Main Ular Tangga 3D (2, 3, atau 4 Pemain)',
     rules: [
       'Tekan LEMPAR DADU di bawah layar saat giliran Anda.',
       'Pion Anda akan berjalan otomatis dari petak 1 menuju petak 100.',
@@ -88,6 +88,36 @@ export const GAME_GUIDES: Record<GameType, GameGuideSpec> = {
       'Jika tidak punya jenis wajib, tekan Cangkul Kartu sampai mendapat jenis yang cocok.',
       'Kartu dengan angka tertinggi pada putaran tersebut menang dan membuka putaran baru.',
       'Pemain pertama yang menghabiskan seluruh kartu di tangan menang!',
+    ],
+  },
+  sambungkata: {
+    title: 'Cara Main Sambung Kata (2, 3, atau 4 Pemain)',
+    rules: [
+      'Lihat huruf terakhir dari kata yang sedang aktif di tengah layar.',
+      'Ketik satu kata bahasa Indonesia yang diawali huruf terakhir tersebut lalu tekan Kirim.',
+      'Kata minimal 3 huruf dan tidak boleh mengulang kata yang sudah terpakai.',
+      'Setiap pemain memiliki 3 nyawa; menekan Lewat akan mengurangi 1 nyawa.',
+      'Pemain dengan poin tertinggi atau bertahan paling akhir keluar sebagai pemenang!',
+    ],
+  },
+  tebakkata: {
+    title: 'Cara Main Tebak Kata (2, 3, atau 4 Pemain)',
+    rules: [
+      'Baca kategori dan petunjuk soal di bagian atas papan permainan.',
+      'Pilih huruf A–Z di layar atau langsung ketik kata jawaban utuh bila sudah yakin.',
+      'Tebakan huruf benar memberi poin dan melanjutkan giliran Anda.',
+      'Jika salah menebak, giliran berpindah ke pemain berikutnya (maksimal 7 kesalahan per ronde).',
+      'Total poin terbanyak setelah 5 ronde menjadi juara Tebak Kata!',
+    ],
+  },
+  tts: {
+    title: 'Cara Main Teka-Teki Silang / TTS (2–4 Pemain)',
+    rules: [
+      'Pilih kotak di papan silang atau ketuk daftar soal Mendatar / Menurun.',
+      'Baca petunjuk soal beserta jumlah kotaknya, lalu ketik jawaban dan tekan Jawab.',
+      'Jawaban benar langsung mengisi kotak papan, menambah poin, dan memberi kesempatan lanjut.',
+      'Gunakan tombol Hint di menu bila ingin membuka 1 huruf bantuan.',
+      'Setelah semua kotak TTS terisi, pemain dengan skor tertinggi menang!',
     ],
   },
 };

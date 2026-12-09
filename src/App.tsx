@@ -7,6 +7,7 @@ import {
   Coins,
   Gamepad2,
   MessageCircle,
+  Music,
   Play,
   Settings,
   Shield,
@@ -17,10 +18,13 @@ import {
 } from 'lucide-react';
 import {
   ChatMessage,
+  ChessMode,
   EmoteEvent,
   GAME_EMOTES,
   GameType,
   GraphicsQuality,
+  MusicSyncState,
+  MusicTrackItem,
   PoolMode,
   PublicUserInfo,
   RoomSnapshot,
@@ -29,10 +33,22 @@ import {
 } from '../shared/gameTypes';
 import { AuthModal } from './components/AuthModal';
 import { GameRoomView } from './components/GameRoomView';
+import { LeaderboardSection } from './components/LeaderboardSection';
+import { MusicPanelModal } from './components/MusicPanelModal';
 import { OwnerPanel } from './components/OwnerPanel';
 import { PlayerAvatar, ProfileAvatarModal } from './components/PlayerAvatar';
-import { PoolRoomConfigModal, PoolShopModal, TableBetConfigModal } from './components/PoolShopModal';
+import { ChessRoomConfigModal, PoolRoomConfigModal, PoolShopModal, TableBetConfigModal } from './components/PoolShopModal';
 import { useVoiceChat } from './hooks/useVoiceChat';
+import {
+  getMusicPlayerState,
+  resumeMusicPlayback,
+  setMusicEndedReporter,
+  setPlaylistTracks,
+  startCalmMusic,
+  stopCalmMusic,
+  subscribeMusicChange,
+  syncServerMusicState,
+} from './utils/soundFx';
 
 interface GameCatalogItem {
   id: GameType;
@@ -49,19 +65,19 @@ const GAME_CATALOG: GameCatalogItem[] = [
     id: 'pool',
     shortTitle: '8/9 Pool',
     title: '8 / 9 Ball & Turnamen Pool',
-    meta: '2 Pemain (8/9 Ball) · 4 Pemain (Turnamen) · Taruhan Poin',
+    meta: '2 Pemain (8/9 Ball) · 3–16 Pemain (Turnamen Custom) · Taruhan Poin',
     description:
-      'Meja biliar 3D realistis dengan mode 8 Ball, 9 Ball, Turnamen 4 pemain, taruhan poin berhadiah pot, serta toko stik & gambar meja.',
+      'Meja biliar 3D realistis dengan mode 8 Ball, 9 Ball, Turnamen Custom 3–16 pemain, taruhan poin berhadiah pot, serta toko stik & gambar meja.',
     image: '/src/assets/images/game_pool_cover_1796645099545.jpg',
     gradient: 'from-emerald-950 to-slate-900',
   },
   {
     id: 'chess',
     shortTitle: 'Catur 3D',
-    title: 'Catur 3D',
-    meta: '2 Pemain · Bidak Staunton 3D · FIDE',
+    title: 'Catur 3D & Turnamen',
+    meta: 'Duel 1v1 (2P) · Turnamen Custom (3–16P) · Bidak Staunton 3D',
     description:
-      'Papan catur kayu kenari dan maple dengan bidak Staunton 3D resmi 2 pemain (Tim Putih vs Tim Hitam), respons cepat tanpa delay.',
+      'Papan catur kayu klasik dengan bidak Staunton 3D resmi, mendukung duel 1v1 maupun Turnamen sistem gugur hingga 16 pemain.',
     image: '/src/assets/images/game_chess_cover_1796645100836.jpg',
     gradient: 'from-amber-950 to-stone-900',
   },
@@ -69,9 +85,9 @@ const GAME_CATALOG: GameCatalogItem[] = [
     id: 'ludo',
     shortTitle: 'Ludo 3D',
     title: 'Ludo Arena',
-    meta: '2–4 Pemain · Dadu 3D · Open Mic',
+    meta: '2, 3, atau 4 Pemain · Dadu 3D · Open Mic',
     description:
-      'Papan Ludo 3D dengan pion mengilap, lemparan dadu berputar, zona bintang aman, dan lemparan bonus saat menangkap lawan.',
+      'Papan Ludo 3D untuk 2, 3, atau 4 pemain dengan pion mengilap, lemparan dadu berputar, zona bintang aman, dan lemparan bonus.',
     image: '/src/assets/images/game_ludo_cover_1796645101358.jpg',
     gradient: 'from-blue-950 to-slate-900',
   },
@@ -89,9 +105,9 @@ const GAME_CATALOG: GameCatalogItem[] = [
     id: 'snakes',
     shortTitle: 'Ular Tangga',
     title: 'Ular Tangga 3D',
-    meta: '2–4 Pemain · Ular & Tangga 3D · Dadu',
+    meta: '2, 3, atau 4 Pemain · Ular & Tangga 3D · Dadu',
     description:
-      'Papan 100 petak berbingkai kayu mahoni dengan ular 3D bergelombang, tangga kayu realistis, pion mengilap, dan lemparan dadu.',
+      'Papan 100 petak berbingkai kayu mahoni untuk 2, 3, atau 4 pemain dengan ular 3D bergelombang, tangga kayu realistis, dan pion mengilap.',
     image: '/src/assets/images/game_snakes_cover_1796657225239.jpg',
     gradient: 'from-amber-950 to-emerald-950',
   },
@@ -125,6 +141,36 @@ const GAME_CATALOG: GameCatalogItem[] = [
     image: '/src/assets/images/game_cangkul_cover_1796735636751.jpg',
     gradient: 'from-emerald-950 to-stone-950',
   },
+  {
+    id: 'sambungkata',
+    shortTitle: 'Sambung Kata',
+    title: 'Sambung Kata Indonesia',
+    meta: '2, 3, atau 4 Pemain · Rantai Kata · 3 Nyawa',
+    description:
+      'Adu cepat merangkai kata bahasa Indonesia dari huruf terakhir lawan! Mendukung 2, 3, hingga 4 pemain atau Bot.',
+    image: '/src/assets/images/game_sambungkata_cover.jpg',
+    gradient: 'from-sky-950 to-indigo-950',
+  },
+  {
+    id: 'tebakkata',
+    shortTitle: 'Tebak Kata',
+    title: 'Tebak Kata Nusantara',
+    meta: '2, 3, atau 4 Pemain · 5 Ronde · Tebak Huruf & Kata',
+    description:
+      'Tebak kata rahasia berdasarkan kategori dan petunjuk cerdas dalam 5 ronde seru bersama teman atau Bot.',
+    image: '/src/assets/images/game_tebakkata_cover.jpg',
+    gradient: 'from-indigo-950 to-amber-950',
+  },
+  {
+    id: 'tts',
+    shortTitle: 'TTS',
+    title: 'Teka-Teki Silang (TTS)',
+    meta: '2, 3, atau 4 Pemain · Papan Silang Mendatar & Menurun',
+    description:
+      'Selesaikan kotak Teka-Teki Silang Nusantara bersama atau beradu skor tercepat mengisi Mendatar dan Menurun.',
+    image: '/src/assets/images/game_tts_cover.jpg',
+    gradient: 'from-slate-900 to-amber-950',
+  },
 ];
 
 export default function App() {
@@ -134,6 +180,7 @@ export default function App() {
   const [ownerClaimed, setOwnerClaimed] = useState(false);
   const [ownerEnvConfigured, setOwnerEnvConfigured] = useState(false);
   const [ownerSyncSignal, setOwnerSyncSignal] = useState(0);
+  const [leaderboardRefresh, setLeaderboardRefresh] = useState(0);
   const [providers, setProviders] = useState({
     instagramOAuth: false,
     tiktokOAuth: false,
@@ -162,6 +209,8 @@ export default function App() {
 
   // Navigation & Modals
   const [booting, setBooting] = useState(true);
+  const [bootProgress, setBootProgress] = useState(0);
+  const bootStartRef = useRef<number>(Date.now());
   const [view, setView] = useState<'lobby' | 'room' | 'owner'>('lobby');
   const [iosTab, setIosTab] = useState<'home' | 'rooms' | 'chat' | 'settings'>('home');
   const [selectedAppId, setSelectedAppId] = useState<GameType>('pool');
@@ -173,7 +222,14 @@ export default function App() {
   const [graphicsModalOpen, setGraphicsModalOpen] = useState(false);
   const [poolShopOpen, setPoolShopOpen] = useState(false);
   const [avatarModalOpen, setAvatarModalOpen] = useState(false);
+  const [musicPanelOpen, setMusicPanelOpen] = useState(false);
+  const [musicOn, setMusicOn] = useState(true);
+  const [musicBannerState, setMusicBannerState] = useState(() => getMusicPlayerState());
   const [poolConfigModal, setPoolConfigModal] = useState<{ open: boolean; withBot: boolean }>({
+    open: false,
+    withBot: false,
+  });
+  const [chessConfigModal, setChessConfigModal] = useState<{ open: boolean; withBot: boolean }>({
     open: false,
     withBot: false,
   });
@@ -199,9 +255,14 @@ export default function App() {
   const lobbyChatEndRef = useRef<HTMLDivElement | null>(null);
   const emoteTimersRef = useRef<number[]>([]);
   const [launchSlotPreset, setLaunchSlotPreset] = useState<Record<string, number>>({
+    ludo: 4,
+    snakes: 4,
     gaple: 4,
     qiuqiu: 4,
     cangkul: 8,
+    sambungkata: 4,
+    tebakkata: 2,
+    tts: 2,
   });
   const pendingRoomIntentRef = useRef<
     | {
@@ -209,6 +270,7 @@ export default function App() {
         gameType: GameType;
         withBot: boolean;
         poolMode?: PoolMode;
+        chessMode?: ChessMode;
         betAmount?: number;
         maxPlayers?: number;
       }
@@ -226,6 +288,40 @@ export default function App() {
   useEffect(() => {
     rtcHandlerRef.current = voice.handleRtcSignal;
   }, [voice.handleRtcSignal]);
+
+  useEffect(() => {
+    setMusicBannerState(getMusicPlayerState());
+    return subscribeMusicChange(() => {
+      setMusicBannerState(getMusicPlayerState());
+    });
+  }, []);
+
+  useEffect(() => {
+    if (musicOn) startCalmMusic();
+    else stopCalmMusic();
+  }, [musicOn]);
+
+  useEffect(() => {
+    if (!musicOn) return;
+    const resume = () => {
+      if (musicOn) resumeMusicPlayback();
+    };
+    window.addEventListener('pointerdown', resume, { passive: true });
+    window.addEventListener('keydown', resume, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', resume);
+      window.removeEventListener('keydown', resume);
+    };
+  }, [musicOn]);
+
+  useEffect(() => {
+    setMusicEndedReporter((trackId) => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'music:track_ended', trackId }));
+      }
+    });
+    return () => setMusicEndedReporter(null);
+  }, []);
 
   // Apply theme to <html> element
   useEffect(() => {
@@ -253,17 +349,17 @@ export default function App() {
 
   // Load initial settings and restore persistent cookie session
   const loadBootstrap = useCallback(async (token?: string | null) => {
-    const startedAt = Date.now();
     try {
       const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
       if (token) headers.Authorization = `Bearer ${token}`;
 
-      const [sRes, meRes] = await Promise.all([
+      const [sRes, meRes, mRes] = await Promise.all([
         fetch('/api/settings', { credentials: 'include' }),
         fetch('/api/auth/me', {
           credentials: 'include',
           headers,
         }),
+        fetch('/api/music', { credentials: 'include' }),
       ]);
       if (sRes.ok) {
         const sJson = await sRes.json();
@@ -277,11 +373,17 @@ export default function App() {
         if (meJson.callbacks) setCallbacks(meJson.callbacks);
         if (meJson.user) setUser(meJson.user);
       }
+      if (mRes.ok) {
+        const mJson = await mRes.json();
+        if (Array.isArray(mJson.tracks)) {
+          setPlaylistTracks(mJson.tracks as MusicTrackItem[]);
+        }
+      }
     } catch {
       // ignore initial fetch failure
     } finally {
-      const elapsed = Date.now() - startedAt;
-      const waitMs = Math.max(0, 450 - elapsed);
+      const elapsed = Date.now() - bootStartRef.current;
+      const waitMs = Math.max(0, 10000 - elapsed);
       window.setTimeout(() => setBooting(false), waitMs);
     }
   }, []);
@@ -289,6 +391,19 @@ export default function App() {
   useEffect(() => {
     loadBootstrap(null);
   }, [loadBootstrap]);
+
+  useEffect(() => {
+    if (!booting) return;
+    const tid = window.setInterval(() => {
+      const elapsed = Date.now() - bootStartRef.current;
+      const pct = Math.min(100, (elapsed / 10000) * 100);
+      setBootProgress(pct);
+      if (elapsed >= 10000) {
+        window.clearInterval(tid);
+      }
+    }, 50);
+    return () => window.clearInterval(tid);
+  }, [booting]);
 
   // Real local clock for iOS Status Bar
   useEffect(() => {
@@ -356,6 +471,7 @@ export default function App() {
               gameType: intent.gameType,
               withBot: intent.withBot,
               poolMode: intent.poolMode,
+              chessMode: intent.chessMode,
               betAmount: intent.betAmount,
               maxPlayers: intent.maxPlayers,
             })
@@ -382,8 +498,12 @@ export default function App() {
           setCurrentRoom(null);
           setActiveEmotes([]);
           setView('lobby');
+          setLeaderboardRefresh((n) => n + 1);
         } else if (msg.type === 'points:sync' && msg.user) {
           setUser(msg.user);
+          setLeaderboardRefresh((n) => n + 1);
+        } else if (msg.type === 'leaderboard:updated') {
+          setLeaderboardRefresh((n) => n + 1);
         } else if (msg.type === 'emote:burst' && msg.emote) {
           const ev = msg.emote as EmoteEvent;
           setActiveEmotes((prev) => [...prev.slice(-5), ev]);
@@ -397,6 +517,12 @@ export default function App() {
           setLobbyMessages((prev) => [...prev.slice(-59), msg.message as ChatMessage]);
         } else if (msg.type === 'theme:updated' && msg.settings) {
           setSettings(msg.settings);
+          setOwnerSyncSignal((n) => n + 1);
+        } else if (msg.type === 'music:state' && msg.musicState) {
+          syncServerMusicState(msg.musicState as MusicSyncState);
+          setOwnerSyncSignal((n) => n + 1);
+        } else if (msg.type === 'music:updated' && Array.isArray(msg.tracks)) {
+          setPlaylistTracks(msg.tracks as MusicTrackItem[]);
           setOwnerSyncSignal((n) => n + 1);
         } else if (msg.type === 'error' && msg.message) {
           setRoomError(msg.message);
@@ -453,7 +579,8 @@ export default function App() {
     withBot: boolean,
     poolMode?: PoolMode,
     betAmount?: number,
-    maxPlayers?: number
+    maxPlayers?: number,
+    chessMode?: ChessMode
   ) => {
     setRoomError(null);
     if (!user || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -462,6 +589,7 @@ export default function App() {
         gameType,
         withBot,
         poolMode,
+        chessMode,
         betAmount,
         maxPlayers,
       };
@@ -475,6 +603,7 @@ export default function App() {
         gameType,
         withBot,
         poolMode,
+        chessMode,
         betAmount,
         maxPlayers,
       })
@@ -484,6 +613,10 @@ export default function App() {
   const createRoom = (gameType: GameType, withBot: boolean) => {
     if (gameType === 'pool') {
       setPoolConfigModal({ open: true, withBot });
+      return;
+    }
+    if (gameType === 'chess') {
+      setChessConfigModal({ open: true, withBot });
       return;
     }
     if (gameType === 'gaple' || gameType === 'qiuqiu' || gameType === 'cangkul') {
@@ -517,23 +650,31 @@ export default function App() {
 
   if (booting) {
     return (
-      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black text-white px-6 text-center">
-        <div className="flex flex-col items-center gap-6 max-w-xs w-full">
-          <div className="ios-squircle flex h-24 w-24 items-center justify-center bg-gradient-to-br from-[#0a84ff] via-[#2563eb] to-[#1d4ed8]">
-            <span className="font-display text-4xl font-bold text-white">
-              {(settings.site_title || 'luthfigame').slice(0, 1).toUpperCase()}
-            </span>
-          </div>
+      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#040712] text-white px-6 text-center">
+        <div className="flex flex-col items-center gap-6 max-w-sm w-full">
+          <img
+            src="/assets/aistudio/LuthfiGame_PNG_250KB_ca23f3f7.png"
+            alt="Logo LuthfiGame"
+            className="h-48 w-48 sm:h-56 sm:w-56 object-contain rounded-[32px] drop-shadow-[0_0_32px_rgba(250,204,21,0.35)]"
+          />
           <div className="space-y-1.5">
-            <h1 className="font-display text-2xl font-bold tracking-tight text-white">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
               {settings.site_title || 'luthfigame'}
             </h1>
-            <p className="text-xs text-[#8e8e93]">
-              Menghubungkan sesi & arena 3D...
+            <p className="text-xs text-[#a1a1aa]">
+              Memuat sesi &amp; arena permainan 3D...
             </p>
           </div>
-          <div className="h-1.5 w-44 overflow-hidden rounded-full bg-white/15">
-            <div className="h-full w-2/3 animate-pulse rounded-full bg-white" />
+          <div className="w-full max-w-[260px] space-y-2">
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/15 border border-white/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500 transition-[width] duration-75"
+                style={{ width: `${Math.max(4, Math.min(100, bootProgress))}%` }}
+              />
+            </div>
+            <div className="font-mono-num text-[11px] font-semibold text-amber-300/90">
+              Memuat {Math.round(bootProgress)}%
+            </div>
           </div>
         </div>
       </div>
@@ -645,15 +786,24 @@ export default function App() {
           micEnabled={voice.micEnabled}
           speakerMuted={voice.speakerMuted}
           micError={voice.micError}
+          musicOn={musicOn}
           activeEmotes={activeEmotes}
           onChangeGraphics={handleChangeGraphics}
           onUserUpdated={setUser}
-          onConfigPool={(poolMode, betAmount) => sendWs({ type: 'room:config_pool', poolMode, betAmount })}
+          onConfigPool={(poolMode, betAmount, maxPlayers) =>
+            sendWs({ type: 'room:config_pool', poolMode, betAmount, maxPlayers })
+          }
+          onConfigChess={(chessMode, maxPlayers) =>
+            sendWs({ type: 'room:config_chess', chessMode, maxPlayers })
+          }
           onConfigSlots={(maxPlayers, betAmount) =>
             sendWs({ type: 'room:config_slots', maxPlayers, betAmount })
           }
           onToggleMic={voice.toggleMic}
           onToggleSpeaker={voice.toggleSpeaker}
+          onToggleMusic={() => setMusicOn((m) => !m)}
+          onOpenMusicPanel={() => setMusicPanelOpen(true)}
+          onVoteSkipMusic={() => sendWs({ type: 'music:vote_skip' })}
           onAddBot={() => sendWs({ type: 'room:add_bot' })}
           onStartGame={() => sendWs({ type: 'room:start' })}
           onLeaveRoom={() => {
@@ -665,6 +815,7 @@ export default function App() {
           onSetPawnColor={(color) => sendWs({ type: 'room:set_pawn_color', color })}
           onSendChat={(text) => sendWs({ type: 'chat:send', text })}
           onSendEmote={(emoji, label) => sendWs({ type: 'emote:send', emoji, label })}
+          onResyncRoom={() => sendWs({ type: 'room:resync' })}
         />
       ) : view === 'owner' && user?.role === 'owner' ? (
         <OwnerPanel
@@ -675,6 +826,7 @@ export default function App() {
           syncSignal={ownerSyncSignal}
           liveRooms={rooms}
           onSettingsSaved={(updated) => setSettings(updated)}
+          onMusicUpdated={(tracks) => setPlaylistTracks(tracks)}
           onBackToLobby={() => {
             if (window.location.hash === '#owner') {
               window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -704,21 +856,21 @@ export default function App() {
                       {settings.announcement}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!user) {
-                        setAuthInitialTab('player');
-                        setAuthModalOpen(true);
-                      } else {
-                        setPoolShopOpen(true);
-                      }
-                    }}
-                    className="ios-tap flex items-center gap-2 rounded-full surface-card px-4 py-2 text-xs font-semibold min-h-[40px]"
-                  >
-                    <ShoppingBag className="h-4 w-4 text-[#ff9f0a]" />
-                    <span>Toko Stik & Meja</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMusicPanelOpen(true)}
+                      className="ios-tap flex items-center gap-2 rounded-full surface-card px-4 py-2 text-xs font-semibold min-h-[40px] max-w-[230px]"
+                      title="Buka Panel Musik, Request Lagu & Vote Skip"
+                    >
+                      <Music className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                      <span className="truncate">
+                        {musicBannerState.currentTrack
+                          ? musicBannerState.currentTrack.title
+                          : 'Panel Musik'}
+                      </span>
+                    </button>
+                  </div>
                 </section>
 
                 {/* Today Widget Spotlight Card */}
@@ -740,7 +892,7 @@ export default function App() {
                         8 / 9 Ball & Turnamen Pool 3D
                       </h2>
                       <p className="mt-1.5 text-xs text-[var(--text-secondary)] leading-relaxed">
-                        Atur taruhan poin, pilih mode 8 Ball, 9 Ball, atau Turnamen 4 pemain dengan Open Mic & Toko Stik.
+                        Atur taruhan poin, pilih mode 8 Ball, 9 Ball, atau Turnamen Custom 3–16 pemain dengan Open Mic &amp; Toko Stik.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2.5">
@@ -785,10 +937,10 @@ export default function App() {
                           className="ios-tap flex flex-col items-center text-center group focus:outline-none"
                         >
                           <div
-                            className={`ios-squircle relative aspect-square w-full max-w-[92px] overflow-hidden bg-gradient-to-br ${game.gradient} ${
+                            className={`ios-squircle relative aspect-square w-full max-w-[92px] overflow-hidden bg-gradient-to-br ${game.gradient} transition-all ${
                               active
-                                ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-canvas)]'
-                                : 'opacity-90 group-hover:opacity-100'
+                                ? 'border-2 border-white ring-2 ring-white/95 shadow-[0_0_16px_rgba(255,255,255,0.45)]'
+                                : 'border border-white/15 opacity-90 group-hover:opacity-100'
                             }`}
                           >
                             <img
@@ -834,19 +986,30 @@ export default function App() {
                     </div>
                   </div>
 
-                  {(selectedApp.id === 'gaple' ||
+                  {(selectedApp.id === 'ludo' ||
+                    selectedApp.id === 'snakes' ||
+                    selectedApp.id === 'gaple' ||
                     selectedApp.id === 'qiuqiu' ||
-                    selectedApp.id === 'cangkul') && (
+                    selectedApp.id === 'cangkul' ||
+                    selectedApp.id === 'sambungkata' ||
+                    selectedApp.id === 'tebakkata' ||
+                    selectedApp.id === 'tts') && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
                       <span className="font-semibold text-[var(--text-secondary)]">
-                        Pilih Slot Meja
+                        Jumlah Pemain
                       </span>
-                      <div className="flex items-center gap-1.5">
-                        {(selectedApp.id === 'gaple'
-                          ? [2, 4]
-                          : selectedApp.id === 'qiuqiu'
-                            ? [2, 4, 6]
-                            : [2, 4, 6, 8]
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(selectedApp.id === 'ludo' ||
+                        selectedApp.id === 'snakes' ||
+                        selectedApp.id === 'sambungkata' ||
+                        selectedApp.id === 'tebakkata' ||
+                        selectedApp.id === 'tts'
+                          ? [2, 3, 4]
+                          : selectedApp.id === 'gaple'
+                            ? [2, 4]
+                            : selectedApp.id === 'qiuqiu'
+                              ? [2, 4, 6]
+                              : [2, 4, 6, 8]
                         ).map((cnt) => (
                           <button
                             key={cnt}
@@ -873,17 +1036,26 @@ export default function App() {
                       onClick={() => createRoom(selectedApp.id, false)}
                       className="ios-tap rounded-[14px] bg-[var(--accent)] px-4 py-3 text-xs font-bold text-[var(--accent-fg)] min-h-[44px]"
                     >
-                      Buat Meja Online
+                      {launchSlotPreset[selectedApp.id]
+                        ? `Buat Meja Online (${launchSlotPreset[selectedApp.id]}P)`
+                        : 'Buat Meja Online'}
                     </button>
                     <button
                       type="button"
                       onClick={() => createRoom(selectedApp.id, true)}
                       className="ios-tap rounded-[14px] bg-[var(--bg-elevated)] px-4 py-3 text-xs font-semibold min-h-[44px]"
                     >
-                      Lawan Bot
+                      {launchSlotPreset[selectedApp.id]
+                        ? `Lawan Bot (${launchSlotPreset[selectedApp.id]}P)`
+                        : 'Lawan Bot'}
                     </button>
                   </div>
                 </section>
+
+                <LeaderboardSection
+                  refreshSignal={leaderboardRefresh}
+                  currentUserId={user?.id}
+                />
               </div>
             )}
 
@@ -966,7 +1138,9 @@ export default function App() {
                                 : r.poolMode === '9ball'
                                 ? '9 BALL'
                                 : '8 BALL'
-                              : r.gameType.toUpperCase()}{' '}
+                              : r.gameType === 'chess' && r.chessMode === 'tournament'
+                                ? 'CATUR TURNAMEN'
+                                : r.gameType.toUpperCase()}{' '}
                             · {r.playerCount}/{r.maxPlayers}
                             {(r.betAmount ?? 0) > 0
                               ? ` · ${r.betAmount?.toLocaleString('id-ID')} Poin`
@@ -1235,6 +1409,27 @@ export default function App() {
                     </div>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => setMusicPanelOpen(true)}
+                    className="ios-tap flex w-full items-center justify-between px-4 py-3.5 text-left min-h-[54px]"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#ff2d55] text-white">
+                        <Music className="h-4 w-4" />
+                      </span>
+                      <span className="text-sm font-medium">Panel Musik &amp; Request Lagu</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)] max-w-[140px]">
+                      <span className="truncate">
+                        {musicBannerState.currentTrack
+                          ? musicBannerState.currentTrack.title
+                          : `${musicBannerState.tracks.length} Lagu`}
+                      </span>
+                      <ChevronRight className="h-4 w-4 shrink-0" />
+                    </div>
+                  </button>
+
                   {user?.role === 'owner' && (
                     <button
                       type="button"
@@ -1399,9 +1594,20 @@ export default function App() {
         withBot={poolConfigModal.withBot}
         userPoints={user?.points ?? 10000}
         onClose={() => setPoolConfigModal({ open: false, withBot: false })}
-        onConfirm={(poolMode, betAmount, withBot) => {
+        onConfirm={(poolMode, betAmount, withBot, maxPlayers) => {
           setPoolConfigModal({ open: false, withBot: false });
-          dispatchCreateRoom('pool', withBot, poolMode, betAmount);
+          dispatchCreateRoom('pool', withBot, poolMode, betAmount, maxPlayers);
+        }}
+      />
+
+      {/* Chess Room Mode & Custom Tournament Modal */}
+      <ChessRoomConfigModal
+        isOpen={chessConfigModal.open}
+        withBot={chessConfigModal.withBot}
+        onClose={() => setChessConfigModal({ open: false, withBot: false })}
+        onConfirm={(chessMode, withBot, maxPlayers) => {
+          setChessConfigModal({ open: false, withBot: false });
+          dispatchCreateRoom('chess', withBot, undefined, undefined, maxPlayers, chessMode);
         }}
       />
 
@@ -1441,6 +1647,24 @@ export default function App() {
           onUpdated={setUser}
         />
       )}
+
+      {/* Panel Musik Online (Upload File, YouTube Link, Request Lagu & Vote Skip) */}
+      <MusicPanelModal
+        isOpen={musicPanelOpen}
+        user={user}
+        authToken={authToken}
+        musicOn={musicOn}
+        onToggleMusic={() => setMusicOn((m) => !m)}
+        onRequestTrack={(trackId) => sendWs({ type: 'music:request', trackId })}
+        onVoteSkip={() => sendWs({ type: 'music:vote_skip' })}
+        onOwnerSelectTrack={(trackId) => sendWs({ type: 'music:owner_select', trackId })}
+        onRequireLogin={() => {
+          setMusicPanelOpen(false);
+          setAuthInitialTab('player');
+          setAuthModalOpen(true);
+        }}
+        onClose={() => setMusicPanelOpen(false)}
+      />
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import type { MusicTrackItem } from '../../shared/gameTypes';
+
 // Efek suara prosedural Web Audio yang realistis (tanpa file eksternal)
 let audioCtx: AudioContext | null = null;
 let noiseBuffer: AudioBuffer | null = null;
@@ -347,108 +349,670 @@ export function playChime() {
 }
 
 // ============================================================================
-// CALM LOUNGE AMBIENT MELODY (Warm Rhodes-like chords + gentle pentatonic notes)
+// SERVER-SYNCED UPLOADED MUSIC ENGINE (File Audio & Link YouTube / URL)
 // ============================================================================
-let musicTimer: number | null = null;
+const MUSIC_VOL_KEY = 'luthfigame_music_volume';
+
+function loadSavedMusicVolume(): number {
+  try {
+    const raw = localStorage.getItem(MUSIC_VOL_KEY);
+    if (raw !== null) {
+      const n = Number.parseFloat(raw);
+      if (Number.isFinite(n)) return Math.min(1, Math.max(0, n));
+    }
+  } catch {
+    // abaikan jika storage tidak tersedia
+  }
+  return 0.55;
+}
+
 let musicPlaying = false;
-let musicStep = 0;
-let musicMasterGain: GainNode | null = null;
+let musicVolume = typeof window !== 'undefined' ? loadSavedMusicVolume() : 0.55;
+let playlistTracks: MusicTrackItem[] = [];
+let currentTrackIndex = 0;
+let serverMusicState: import('../../shared/gameTypes').MusicSyncState = {
+  tracks: [],
+  currentTrackId: null,
+  currentTrackIndex: 0,
+  startedAtMs: Date.now(),
+  requestQueue: [],
+  skipVotes: [],
+  skipThreshold: 2,
+  onlineCount: 1,
+};
+let bgAudioEl: HTMLAudioElement | null = null;
+let activeTrackId: string | null = null;
+let activeYoutubeVideoId: string | null = null;
+let syncedStartedAtMs = 0;
+let pendingSeekTrackId: string | null = null;
+let trackEndedReporter: ((trackId: string) => void) | null = null;
+let currentTimeSec = 0;
+let durationSec = 0;
+let autoplayBlocked = false;
+let playbackError: string | null = null;
+let progressPollTimer: number | null = null;
+let ytBlockedCheckTimer: number | null = null;
+const musicListeners = new Set<() => void>();
 
-// Peaceful Cmaj9 -> Am9 -> Fmaj9 -> G6 progression (Hz)
-const CALM_CHORDS: number[][] = [
-  [130.81, 196.0, 246.94, 293.66], // Cmaj9
-  [110.0, 164.81, 220.0, 246.94],  // Am9
-  [174.61, 220.0, 261.63, 329.63], // Fmaj7
-  [196.0, 246.94, 293.66, 329.63], // G6
-];
+interface YtPlayerInstance {
+  loadVideoById: (opts: { videoId: string; startSeconds?: number }) => void;
+  playVideo: () => void;
+  pauseVideo: () => void;
+  stopVideo: () => void;
+  setVolume: (vol: number) => void;
+  mute?: () => void;
+  unMute?: () => void;
+  seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime?: () => number;
+  getDuration?: () => number;
+  getPlayerState?: () => number;
+  getIframe?: () => HTMLIFrameElement;
+  destroy: () => void;
+}
 
-// Gentle pentatonic bell-like melody phrases
-const CALM_MELODY: Array<number | null> = [
-  523.25, null, 659.25, 587.33,
-  523.25, null, 440.0, null,
-  493.88, null, 587.33, 659.25,
-  587.33, null, 392.0, null,
-];
+interface YtGlobalNamespace {
+  Player: new (
+    el: HTMLElement | string,
+    opts: {
+      height?: string | number;
+      width?: string | number;
+      videoId?: string;
+      playerVars?: Record<string, unknown>;
+      events?: {
+        onReady?: (e: { target: YtPlayerInstance }) => void;
+        onStateChange?: (e: { data: number; target: YtPlayerInstance }) => void;
+        onError?: (e: { data?: number }) => void;
+      };
+    }
+  ) => YtPlayerInstance;
+  PlayerState?: { ENDED: number; PLAYING: number; PAUSED: number };
+}
 
-function scheduleCalmStep() {
-  const ctx = getCtx();
-  if (!ctx || !musicPlaying) return;
+let ytPlayer: YtPlayerInstance | null = null;
+let ytPlayerReady = false;
+let ytApiLoading = false;
+let ytPendingVideo: { videoId: string; startSeconds: number; trackId: string } | null = null;
 
-  if (!musicMasterGain) {
-    musicMasterGain = ctx.createGain();
-    musicMasterGain.gain.value = 0.24;
+function notifyMusicListeners() {
+  musicListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // abaikan error subscriber
+    }
+  });
+}
 
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 920;
-    filter.Q.value = 0.7;
-
-    musicMasterGain.connect(filter);
-    filter.connect(ctx.destination);
+function syncDurationFromActivePlayer() {
+  if (activeYoutubeVideoId && ytPlayer && ytPlayerReady) {
+    try {
+      const cur = ytPlayer.getCurrentTime?.();
+      const dur = ytPlayer.getDuration?.();
+      if (typeof cur === 'number' && Number.isFinite(cur) && cur >= 0) {
+        currentTimeSec = cur;
+      }
+      if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+        durationSec = dur;
+      }
+    } catch {
+      // abaikan jika player belum siap
+    }
+  } else if (bgAudioEl && bgAudioEl.src) {
+    if (Number.isFinite(bgAudioEl.currentTime)) {
+      currentTimeSec = bgAudioEl.currentTime;
+    }
+    if (Number.isFinite(bgAudioEl.duration) && bgAudioEl.duration > 0) {
+      durationSec = bgAudioEl.duration;
+    }
   }
+}
 
-  const now = ctx.currentTime;
-  const chordIdx = Math.floor(musicStep / 4) % CALM_CHORDS.length;
+function ensureProgressPolling() {
+  if (typeof window === 'undefined') return;
+  if (progressPollTimer !== null) return;
+  progressPollTimer = window.setInterval(() => {
+    if (musicListeners.size === 0) {
+      if (progressPollTimer !== null) {
+        window.clearInterval(progressPollTimer);
+        progressPollTimer = null;
+      }
+      return;
+    }
+    if (!musicPlaying) return;
+    const prevCur = Math.floor(currentTimeSec);
+    const prevDur = Math.floor(durationSec);
+    syncDurationFromActivePlayer();
+    if (Math.floor(currentTimeSec) !== prevCur || Math.floor(durationSec) !== prevDur) {
+      notifyMusicListeners();
+    }
+  }, 500);
+}
 
-  // Play warm sustained pad chord every 4 steps (~3.6 seconds)
-  if (musicStep % 4 === 0) {
-    const chord = CALM_CHORDS[chordIdx];
-    chord.forEach((freq, i) => {
-      if (!musicMasterGain) return;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = i === 0 ? 'sine' : 'triangle';
-      osc.frequency.setValueAtTime(freq, now);
+function applyVolumeToPlayers() {
+  if (bgAudioEl) {
+    bgAudioEl.volume = musicVolume;
+    bgAudioEl.muted = musicVolume <= 0;
+  }
+  if (ytPlayer && ytPlayerReady) {
+    try {
+      const pct = Math.round(musicVolume * 100);
+      ytPlayer.setVolume(pct);
+      if (pct <= 0) ytPlayer.mute?.();
+      else ytPlayer.unMute?.();
+    } catch {
+      // abaikan
+    }
+  }
+}
 
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(i === 0 ? 0.11 : 0.055, now + 0.6);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 3.8);
+export function setMusicVolume(nextVol: number) {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(nextVol) ? nextVol : 0.55));
+  musicVolume = clamped;
+  try {
+    localStorage.setItem(MUSIC_VOL_KEY, String(clamped));
+  } catch {
+    // abaikan
+  }
+  applyVolumeToPlayers();
+  notifyMusicListeners();
+}
 
-      osc.connect(gain).connect(musicMasterGain);
-      osc.start(now);
-      osc.stop(now + 3.9);
+export function getMusicVolume(): number {
+  return musicVolume;
+}
+
+export function seekMusicTo(seconds: number) {
+  const safeSec = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  if (activeYoutubeVideoId && ytPlayer && ytPlayerReady) {
+    try {
+      ytPlayer.seekTo?.(safeSec, true);
+      currentTimeSec = safeSec;
+      notifyMusicListeners();
+    } catch {
+      // abaikan
+    }
+    return;
+  }
+  if (bgAudioEl && bgAudioEl.src) {
+    try {
+      const maxDur = Number.isFinite(bgAudioEl.duration) ? bgAudioEl.duration : safeSec;
+      bgAudioEl.currentTime = Math.min(maxDur, safeSec);
+      currentTimeSec = bgAudioEl.currentTime;
+      notifyMusicListeners();
+    } catch {
+      // abaikan
+    }
+  }
+}
+
+export function setMusicEndedReporter(cb: ((trackId: string) => void) | null) {
+  trackEndedReporter = cb;
+}
+
+function advanceLocallyOrReport() {
+  if (!activeTrackId) return;
+  if (trackEndedReporter) {
+    trackEndedReporter(activeTrackId);
+  } else if (musicPlaying && playlistTracks.length > 0) {
+    if (playlistTracks.length > 1) {
+      let nextIdx = currentTrackIndex;
+      while (nextIdx === currentTrackIndex) {
+        nextIdx = Math.floor(Math.random() * playlistTracks.length);
+      }
+      currentTrackIndex = nextIdx;
+    } else {
+      currentTrackIndex = 0;
+    }
+    playCurrentPlaylistTrack(true);
+  }
+}
+
+function extractTrackYoutubeId(track: MusicTrackItem): string | null {
+  if (track.youtube_id && /^[a-zA-Z0-9_-]{11}$/.test(track.youtube_id)) {
+    return track.youtube_id;
+  }
+  if (track.url.startsWith('youtube://')) {
+    const id = track.url.slice('youtube://'.length);
+    return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+  }
+  return null;
+}
+
+function scheduleYtAutoplayCheck() {
+  if (ytBlockedCheckTimer !== null) {
+    window.clearTimeout(ytBlockedCheckTimer);
+    ytBlockedCheckTimer = null;
+  }
+  ytBlockedCheckTimer = window.setTimeout(() => {
+    ytBlockedCheckTimer = null;
+    if (!musicPlaying || !activeYoutubeVideoId || !ytPlayer || !ytPlayerReady) return;
+    try {
+      const state = ytPlayer.getPlayerState?.();
+      if (state !== 1 && state !== 3) {
+        autoplayBlocked = true;
+        notifyMusicListeners();
+      }
+    } catch {
+      // abaikan
+    }
+  }, 1600);
+}
+
+function ensureYtPlayer(initialVideoId: string, startSeconds: number, trackId: string) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  ytPendingVideo = { videoId: initialVideoId, startSeconds, trackId };
+
+  const win = window as unknown as {
+    YT?: YtGlobalNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  };
+
+  const createInstance = () => {
+    if (!win.YT?.Player || ytPlayer) return;
+    let host = document.getElementById('luthfi-yt-music-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'luthfi-yt-music-host';
+      // Tetap berada di dalam viewport dengan opacity minimal agar browser mengizinkan pemutaran audio iframe
+      host.style.position = 'fixed';
+      host.style.right = '4px';
+      host.style.bottom = '4px';
+      host.style.width = '200px';
+      host.style.height = '113px';
+      host.style.opacity = '0.01';
+      host.style.pointerEvents = 'none';
+      host.style.zIndex = '0';
+      host.style.overflow = 'hidden';
+      const inner = document.createElement('div');
+      inner.id = 'luthfi-yt-music-iframe';
+      host.appendChild(inner);
+      document.body.appendChild(host);
+    }
+
+    ytPlayer = new win.YT.Player('luthfi-yt-music-iframe', {
+      height: '113',
+      width: '200',
+      videoId: ytPendingVideo?.videoId || initialVideoId,
+      playerVars: {
+        autoplay: 1,
+        controls: 0,
+        disablekb: 1,
+        fs: 0,
+        playsinline: 1,
+        rel: 0,
+        enablejsapi: 1,
+        origin: window.location.origin,
+        start: Math.max(0, Math.floor(ytPendingVideo?.startSeconds || 0)),
+      },
+      events: {
+        onReady: (e) => {
+          ytPlayerReady = true;
+          try {
+            const iframe = e.target.getIframe?.();
+            if (iframe) {
+              iframe.setAttribute('allow', 'autoplay; encrypted-media');
+            }
+          } catch {
+            // abaikan
+          }
+          applyVolumeToPlayers();
+          if (!musicPlaying) {
+            e.target.pauseVideo();
+            return;
+          }
+          if (ytPendingVideo) {
+            const p = ytPendingVideo;
+            ytPendingVideo = null;
+            activeYoutubeVideoId = p.videoId;
+            e.target.loadVideoById({ videoId: p.videoId, startSeconds: p.startSeconds });
+            e.target.playVideo();
+          } else {
+            e.target.playVideo();
+          }
+          scheduleYtAutoplayCheck();
+        },
+        onStateChange: (e) => {
+          if (e.data === 1) {
+            autoplayBlocked = false;
+            playbackError = null;
+            syncDurationFromActivePlayer();
+            ensureProgressPolling();
+            notifyMusicListeners();
+          } else if (e.data === 0) {
+            advanceLocallyOrReport();
+          }
+        },
+        onError: (e) => {
+          const code = e?.data;
+          if (code === 101 || code === 150) {
+            playbackError = 'Video YouTube ini membatasi pemutaran di web (embed diblokir pemilik).';
+          } else if (code === 100) {
+            playbackError = 'Video YouTube tidak ditemukan atau bersifat privat.';
+          } else {
+            playbackError = 'Gagal memutar stream YouTube di browser ini.';
+          }
+          notifyMusicListeners();
+          if (musicPlaying && playlistTracks.length > 1) {
+            window.setTimeout(() => advanceLocallyOrReport(), 1400);
+          }
+        },
+      },
     });
+  };
+
+  if (win.YT?.Player) {
+    if (!ytPlayer) {
+      createInstance();
+    } else if (ytPlayerReady) {
+      applyVolumeToPlayers();
+      if (activeYoutubeVideoId !== initialVideoId) {
+        activeYoutubeVideoId = initialVideoId;
+        ytPlayer.loadVideoById({ videoId: initialVideoId, startSeconds });
+      }
+      ytPlayer.playVideo();
+      scheduleYtAutoplayCheck();
+    }
+    return;
   }
 
-  // Play soft chime melody note
-  const note = CALM_MELODY[musicStep % CALM_MELODY.length];
-  if (note && musicMasterGain) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(note, now + 0.05);
+  if (!ytApiLoading) {
+    ytApiLoading = true;
+    const prevReady = win.onYouTubeIframeAPIReady;
+    win.onYouTubeIframeAPIReady = () => {
+      prevReady?.();
+      createInstance();
+    };
+    const script = document.createElement('script');
+    script.src = 'https://www.youtube.com/iframe_api';
+    script.async = true;
+    document.head.appendChild(script);
+  }
+}
 
-    gain.gain.setValueAtTime(0.0001, now + 0.05);
-    gain.gain.linearRampToValueAtTime(0.08, now + 0.14);
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + 1.45);
+function pauseYoutubePlayer(clearVideo = false) {
+  ytPendingVideo = null;
+  if (ytBlockedCheckTimer !== null) {
+    window.clearTimeout(ytBlockedCheckTimer);
+    ytBlockedCheckTimer = null;
+  }
+  if (ytPlayer && ytPlayerReady) {
+    try {
+      if (clearVideo) {
+        ytPlayer.stopVideo();
+        activeYoutubeVideoId = null;
+      } else {
+        ytPlayer.pauseVideo();
+      }
+    } catch {
+      // abaikan error yt player
+    }
+  }
+}
 
-    osc.connect(gain).connect(musicMasterGain);
-    osc.start(now + 0.05);
-    osc.stop(now + 1.5);
+function ensureBgAudioEl(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!bgAudioEl) {
+    const el = new Audio();
+    el.preload = 'auto';
+    el.volume = musicVolume;
+    el.muted = musicVolume <= 0;
+    el.addEventListener('loadedmetadata', () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        durationSec = el.duration;
+      }
+      if (activeTrackId && pendingSeekTrackId === activeTrackId) {
+        pendingSeekTrackId = null;
+        const elapsedSec = Math.max(0, (Date.now() - syncedStartedAtMs) / 1000);
+        if (
+          Number.isFinite(el.duration) &&
+          el.duration > 6 &&
+          elapsedSec > 2 &&
+          elapsedSec < el.duration - 2
+        ) {
+          try {
+            el.currentTime = elapsedSec;
+          } catch {
+            // abaikan jika seek belum siap
+          }
+        }
+      }
+      currentTimeSec = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      notifyMusicListeners();
+    });
+    el.addEventListener('durationchange', () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        durationSec = el.duration;
+        notifyMusicListeners();
+      }
+    });
+    el.addEventListener('playing', () => {
+      autoplayBlocked = false;
+      playbackError = null;
+      ensureProgressPolling();
+      notifyMusicListeners();
+    });
+    el.addEventListener('error', () => {
+      playbackError = 'Gagal memuat file audio lagu ini.';
+      notifyMusicListeners();
+    });
+    el.addEventListener('ended', () => {
+      advanceLocallyOrReport();
+    });
+    bgAudioEl = el;
+  }
+  return bgAudioEl;
+}
+
+function playCurrentPlaylistTrack(forceReload = false): boolean {
+  if (playlistTracks.length === 0) return false;
+  if (currentTrackIndex >= playlistTracks.length || currentTrackIndex < 0) {
+    currentTrackIndex = 0;
+  }
+  const track = playlistTracks[currentTrackIndex];
+  if (!track) return false;
+
+  const ytId = extractTrackYoutubeId(track);
+  if (ytId) {
+    if (bgAudioEl) {
+      bgAudioEl.pause();
+      bgAudioEl.removeAttribute('src');
+    }
+    const changed = forceReload || activeTrackId !== track.id || activeYoutubeVideoId !== ytId;
+    if (changed) {
+      currentTimeSec = 0;
+      durationSec = 0;
+      playbackError = null;
+    }
+    activeTrackId = track.id;
+    syncedStartedAtMs = serverMusicState.startedAtMs || Date.now();
+    const startSec = changed ? Math.max(0, Math.floor((Date.now() - syncedStartedAtMs) / 1000)) : 0;
+    ensureYtPlayer(ytId, startSec, track.id);
+    ensureProgressPolling();
+    notifyMusicListeners();
+    return true;
   }
 
-  musicStep = (musicStep + 1) % 64;
+  pauseYoutubePlayer(true);
+
+  const el = ensureBgAudioEl();
+  if (!el) return false;
+  applyVolumeToPlayers();
+
+  if (forceReload || activeTrackId !== track.id) {
+    activeTrackId = track.id;
+    syncedStartedAtMs = serverMusicState.startedAtMs || Date.now();
+    pendingSeekTrackId = track.id;
+    currentTimeSec = 0;
+    durationSec = 0;
+    playbackError = null;
+    el.src = track.url;
+    el.currentTime = 0;
+  }
+  el.play()
+    .then(() => {
+      autoplayBlocked = false;
+      playbackError = null;
+      ensureProgressPolling();
+      notifyMusicListeners();
+    })
+    .catch(() => {
+      autoplayBlocked = true;
+      notifyMusicListeners();
+    });
+  notifyMusicListeners();
+  return true;
+}
+
+/** Dipanggil saat interaksi pengguna agar audio/YouTube yang sempat tertahan autoplay langsung berbunyi. */
+export function resumeMusicPlayback(): boolean {
+  if (!musicPlaying || playlistTracks.length === 0) return false;
+  const track = playlistTracks[currentTrackIndex];
+  if (!track) return false;
+
+  const ytId = extractTrackYoutubeId(track);
+  if (ytId) {
+    if (ytPlayer && ytPlayerReady) {
+      try {
+        const state = ytPlayer.getPlayerState?.();
+        applyVolumeToPlayers();
+        if (state !== 1 && state !== 3) {
+          ytPlayer.playVideo();
+          autoplayBlocked = false;
+          notifyMusicListeners();
+        }
+        return true;
+      } catch {
+        // abaikan
+      }
+    }
+    return playCurrentPlaylistTrack(false);
+  }
+
+  const el = ensureBgAudioEl();
+  if (el && el.paused) {
+    applyVolumeToPlayers();
+    el.play()
+      .then(() => {
+        autoplayBlocked = false;
+        playbackError = null;
+        ensureProgressPolling();
+        notifyMusicListeners();
+      })
+      .catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+export function syncServerMusicState(state: import('../../shared/gameTypes').MusicSyncState) {
+  const prevTrackId = serverMusicState.currentTrackId;
+  const prevStartedAt = serverMusicState.startedAtMs;
+  serverMusicState = state;
+  playlistTracks = Array.isArray(state.tracks) ? [...state.tracks] : [];
+
+  if (playlistTracks.length === 0 || !state.currentTrackId) {
+    currentTrackIndex = 0;
+    activeTrackId = null;
+    pendingSeekTrackId = null;
+    currentTimeSec = 0;
+    durationSec = 0;
+    autoplayBlocked = false;
+    playbackError = null;
+    if (bgAudioEl) {
+      bgAudioEl.pause();
+      bgAudioEl.removeAttribute('src');
+    }
+    pauseYoutubePlayer(true);
+    notifyMusicListeners();
+    return;
+  }
+
+  const foundIdx = playlistTracks.findIndex((t) => t.id === state.currentTrackId);
+  currentTrackIndex = foundIdx >= 0 ? foundIdx : 0;
+
+  if (musicPlaying) {
+    const changed = prevTrackId !== state.currentTrackId || prevStartedAt !== state.startedAtMs;
+    playCurrentPlaylistTrack(changed);
+  } else {
+    notifyMusicListeners();
+  }
+}
+
+export function setPlaylistTracks(tracks: MusicTrackItem[]) {
+  const safeTracks = Array.isArray(tracks) ? [...tracks] : [];
+  const kept = safeTracks.find((t) => t.id === serverMusicState.currentTrackId);
+  const randomStartTrack =
+    safeTracks.length > 0
+      ? safeTracks[Math.floor(Math.random() * safeTracks.length)]
+      : undefined;
+  const nextCurrentId = kept ? kept.id : (randomStartTrack?.id ?? null);
+  const nextIdx = nextCurrentId ? safeTracks.findIndex((t) => t.id === nextCurrentId) : 0;
+  syncServerMusicState({
+    ...serverMusicState,
+    tracks: safeTracks,
+    currentTrackId: nextCurrentId,
+    currentTrackIndex: Math.max(0, nextIdx),
+  });
 }
 
 export function startCalmMusic(): boolean {
-  if (musicPlaying) return true;
-  const ctx = getCtx();
-  if (!ctx) return false;
   musicPlaying = true;
-  scheduleCalmStep();
-  musicTimer = window.setInterval(scheduleCalmStep, 900);
-  return true;
+  if (playlistTracks.length > 0) {
+    return playCurrentPlaylistTrack(false);
+  }
+  notifyMusicListeners();
+  return false;
 }
 
 export function stopCalmMusic() {
   musicPlaying = false;
-  if (musicTimer !== null) {
-    clearInterval(musicTimer);
-    musicTimer = null;
+  autoplayBlocked = false;
+  if (bgAudioEl) {
+    bgAudioEl.pause();
   }
+  pauseYoutubePlayer(false);
+  notifyMusicListeners();
+}
+
+export function getMusicPlayerState(): {
+  isPlaying: boolean;
+  tracks: MusicTrackItem[];
+  currentIndex: number;
+  currentTrack: MusicTrackItem | null;
+  syncState: import('../../shared/gameTypes').MusicSyncState;
+  currentTimeSec: number;
+  durationSec: number;
+  volume: number;
+  autoplayBlocked: boolean;
+  playbackError: string | null;
+} {
+  syncDurationFromActivePlayer();
+  return {
+    isPlaying: musicPlaying,
+    tracks: playlistTracks,
+    currentIndex: currentTrackIndex,
+    currentTrack: playlistTracks[currentTrackIndex] ?? null,
+    syncState: serverMusicState,
+    currentTimeSec,
+    durationSec,
+    volume: musicVolume,
+    autoplayBlocked,
+    playbackError,
+  };
+}
+
+export function subscribeMusicChange(cb: () => void): () => void {
+  musicListeners.add(cb);
+  if (musicPlaying) {
+    ensureProgressPolling();
+  }
+  return () => {
+    musicListeners.delete(cb);
+  };
 }
 
 export function isCalmMusicPlaying(): boolean {
   return musicPlaying;
 }
+
 

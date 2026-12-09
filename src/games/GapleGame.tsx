@@ -282,10 +282,10 @@ export const GapleGame: React.FC<GapleGameProps> = ({
         {opponents.map((opp) => (
           <div
             key={opp.seat}
-            className={`flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 backdrop-blur-sm transition-colors ${
+            className={`flex items-center gap-2 rounded-2xl border px-2.5 py-1.5 transition-colors ${
               opp.isCurrent
-                ? 'border-rose-400/80 bg-rose-950/60 shadow-lg shadow-rose-950/40'
-                : 'border-white/10 bg-black/45'
+                ? 'border-rose-400/80 bg-rose-950/80 shadow-md shadow-rose-950/40'
+                : 'border-white/10 bg-black/65'
             }`}
           >
             <PlayerAvatar

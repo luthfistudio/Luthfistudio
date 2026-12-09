@@ -197,10 +197,10 @@ export const CangkulGame: React.FC<CangkulGameProps> = ({
           return (
             <div
               key={seat}
-              className={`flex items-center justify-between gap-1.5 rounded-xl border px-2 py-1 backdrop-blur-sm transition-colors ${
+              className={`flex items-center justify-between gap-1.5 rounded-xl border px-2 py-1 transition-colors ${
                 isCurrent
-                  ? 'border-rose-400/80 bg-rose-950/60 shadow-lg'
-                  : 'border-white/10 bg-black/45'
+                  ? 'border-rose-400/80 bg-rose-950/75 shadow-md'
+                  : 'border-white/10 bg-black/65'
               }`}
             >
               <div className="flex items-center gap-1.5 min-w-0">

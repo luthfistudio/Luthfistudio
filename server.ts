@@ -18,6 +18,7 @@ async function startServer() {
 
   const authRouter = createAuthRouter({
     onThemeUpdated: (settings) => mp.broadcastThemeUpdated(settings),
+    onMusicUpdated: (tracks) => mp.broadcastMusicUpdated(tracks),
     getLiveLobbyStats: () => mp.getLiveLobbyStats(),
     onProfileUpdated: (user) => mp.syncUserProfile(user),
     onOwnerDataChanged: (reason) => mp.notifyOwnersSync(reason),

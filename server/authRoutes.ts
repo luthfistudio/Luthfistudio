@@ -1,18 +1,27 @@
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import express, { NextFunction, Request, Response } from 'express';
-import { POOL_CUES, POOL_DECALS, POOL_TABLES } from '../shared/gameTypes.ts';
+import fs from 'fs';
+import path from 'path';
+import { MusicTrackItem, POOL_CUES, POOL_DECALS, POOL_TABLES } from '../shared/gameTypes.ts';
 import {
   buyPoolShopItem,
   createSession,
   db,
   DbUser,
+  deleteMusicTrack,
   equipPoolShopItem,
+  getLeaderboard,
+  getMusicTrackById,
   getSiteSettings,
   getUserByToken,
   hashPassword,
   hasOwnerAccount,
+  insertMusicTrack,
+  listMusicTracks,
   PublicUser,
   recordLoginLog,
+  renameMusicTrack,
   revokeSession,
   timingSafeStringMatch,
   toPublicUser,
@@ -173,8 +182,192 @@ function normalizePhone(raw: string): string {
   return raw.replace(/[^\d+]/g, '');
 }
 
+const AUDIO_DIR = path.resolve(process.cwd(), 'data', 'audio');
+if (!fs.existsSync(AUDIO_DIR)) {
+  fs.mkdirSync(AUDIO_DIR, { recursive: true });
+}
+
+const ALLOWED_AUDIO_BY_EXT: Record<string, { ext: string; mime: string }> = {
+  '.mp3': { ext: '.mp3', mime: 'audio/mpeg' },
+  '.m4a': { ext: '.m4a', mime: 'audio/mp4' },
+  '.mp4': { ext: '.m4a', mime: 'audio/mp4' },
+  '.aac': { ext: '.aac', mime: 'audio/aac' },
+  '.ogg': { ext: '.ogg', mime: 'audio/ogg' },
+  '.opus': { ext: '.opus', mime: 'audio/ogg' },
+  '.wav': { ext: '.wav', mime: 'audio/wav' },
+  '.webm': { ext: '.webm', mime: 'audio/webm' },
+  '.flac': { ext: '.flac', mime: 'audio/flac' },
+};
+
+const ALLOWED_AUDIO_BY_MIME: Record<string, { ext: string; mime: string }> = {
+  'audio/mpeg': { ext: '.mp3', mime: 'audio/mpeg' },
+  'audio/mp3': { ext: '.mp3', mime: 'audio/mpeg' },
+  'audio/mp4': { ext: '.m4a', mime: 'audio/mp4' },
+  'audio/x-m4a': { ext: '.m4a', mime: 'audio/mp4' },
+  'audio/m4a': { ext: '.m4a', mime: 'audio/mp4' },
+  'audio/aac': { ext: '.aac', mime: 'audio/aac' },
+  'audio/ogg': { ext: '.ogg', mime: 'audio/ogg' },
+  'application/ogg': { ext: '.ogg', mime: 'audio/ogg' },
+  'audio/opus': { ext: '.opus', mime: 'audio/ogg' },
+  'audio/wav': { ext: '.wav', mime: 'audio/wav' },
+  'audio/x-wav': { ext: '.wav', mime: 'audio/wav' },
+  'audio/wave': { ext: '.wav', mime: 'audio/wav' },
+  'audio/webm': { ext: '.webm', mime: 'audio/webm' },
+  'audio/flac': { ext: '.flac', mime: 'audio/flac' },
+  'audio/x-flac': { ext: '.flac', mime: 'audio/flac' },
+};
+
+function resolveAllowedAudioType(
+  rawFilename: string,
+  rawMime: string
+): { ext: string; mime: string } | null {
+  const cleanMime = rawMime.split(';')[0].trim().toLowerCase();
+  const ext = path.extname(rawFilename.trim()).toLowerCase();
+  if (ext && ALLOWED_AUDIO_BY_EXT[ext]) {
+    return ALLOWED_AUDIO_BY_EXT[ext];
+  }
+  if (cleanMime && ALLOWED_AUDIO_BY_MIME[cleanMime]) {
+    return ALLOWED_AUDIO_BY_MIME[cleanMime];
+  }
+  return null;
+}
+
+function resolveSafeAudioPath(filename: string): string | null {
+  const base = path.basename(filename);
+  if (!base || base !== filename || base.includes('..')) return null;
+  const resolved = path.resolve(AUDIO_DIR, base);
+  if (!resolved.startsWith(AUDIO_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function decodeHeaderValue(raw: string | string[] | undefined): string {
+  const str = Array.isArray(raw) ? raw[0] : raw;
+  if (!str) return '';
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+const YOUTUBE_ALLOWED_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+]);
+
+function extractYoutubeVideoId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!YOUTUBE_ALLOWED_HOSTS.has(host)) return null;
+
+  let candidate = '';
+  if (host === 'youtu.be') {
+    candidate = parsed.pathname.split('/').filter(Boolean)[0] || '';
+  } else {
+    const vParam = parsed.searchParams.get('v');
+    if (vParam) {
+      candidate = vParam;
+    } else {
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (
+        segments.length >= 2 &&
+        (segments[0] === 'shorts' || segments[0] === 'embed' || segments[0] === 'live')
+      ) {
+        candidate = segments[1];
+      }
+    }
+  }
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(candidate)) return null;
+  return candidate;
+}
+
+async function fetchYoutubeTitle(videoId: string): Promise<string> {
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const endpoints = [
+    `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+    `https://noembed.com/embed?url=${encodeURIComponent(canonicalUrl)}`,
+  ];
+  for (const endpoint of endpoints) {
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(endpoint, { signal: controller.signal });
+      clearTimeout(tid);
+      if (!res.ok) continue;
+      const data = (await res.json()) as { title?: unknown; author_name?: unknown };
+      if (typeof data?.title === 'string' && data.title.trim().length > 0) {
+        const clean = data.title.replace(/[\r\n\t]/g, ' ').trim();
+        return clean.slice(0, 80);
+      }
+    } catch {
+      // lanjut ke fallback berikutnya
+    }
+  }
+  return `YouTube Audio (${videoId})`;
+}
+
+async function tryDownloadYoutubeAudio(
+  videoId: string,
+  destPath: string
+): Promise<{ ok: boolean; sizeBytes: number; mimeType: string }> {
+  const ytdlpBin = path.resolve(process.cwd(), 'data', 'bin', 'yt-dlp');
+  if (!fs.existsSync(ytdlpBin)) {
+    return { ok: false, sizeBytes: 0, mimeType: 'audio/youtube' };
+  }
+  const canonicalWatch = `https://www.youtube.com/watch?v=${videoId}`;
+  const args = [
+    '--js-runtimes',
+    'node',
+    '-f',
+    'bestaudio[ext=m4a]/bestaudio',
+    '--no-playlist',
+    '--max-filesize',
+    '45M',
+    '-o',
+    destPath,
+  ];
+  const cookiesPath = process.env.YOUTUBE_COOKIES_PATH?.trim();
+  if (cookiesPath && fs.existsSync(cookiesPath)) {
+    args.push('--cookies', cookiesPath);
+  }
+  args.push(canonicalWatch);
+
+  return new Promise((resolve) => {
+    execFile(ytdlpBin, args, { timeout: 14000, maxBuffer: 1024 * 1024 }, async (err) => {
+      if (err) {
+        await fs.promises.unlink(destPath).catch(() => {});
+        resolve({ ok: false, sizeBytes: 0, mimeType: 'audio/youtube' });
+        return;
+      }
+      try {
+        const stat = await fs.promises.stat(destPath);
+        if (stat.size > 0) {
+          resolve({ ok: true, sizeBytes: stat.size, mimeType: 'audio/mp4' });
+          return;
+        }
+      } catch {
+        // abaikan jika file belum terbentuk
+      }
+      await fs.promises.unlink(destPath).catch(() => {});
+      resolve({ ok: false, sizeBytes: 0, mimeType: 'audio/youtube' });
+    });
+  });
+}
+
 export function createAuthRouter(options: {
   onThemeUpdated: (settings: Record<string, string>) => void;
+  onMusicUpdated?: (tracks: MusicTrackItem[]) => void;
   getLiveLobbyStats: () => { activeRooms: number; onlinePlayers: number };
   onProfileUpdated?: (user: PublicUser) => void;
   onOwnerDataChanged?: (reason: string) => void;
@@ -241,6 +434,11 @@ export function createAuthRouter(options: {
   // Public settings
   router.get('/api/settings', (_req, res) => {
     res.json({ settings: getSiteSettings() });
+  });
+
+  // Public player leaderboard (Waktu Main Terbanyak & Poin Terbanyak)
+  router.get('/api/leaderboard', (_req, res) => {
+    res.json(getLeaderboard(10));
   });
 
   // Auth status & provider availability
@@ -1077,6 +1275,493 @@ export function createAuthRouter(options: {
     options.onThemeUpdated(updated);
     options.onOwnerDataChanged?.('settings_updated');
     res.json({ settings: updated });
+  });
+
+  // ============================================================================
+  // PUBLIC PLAYLIST & AUDIO STREAMING + OWNER UPLOAD/MANAGE MUSIC
+  // ============================================================================
+  router.get('/api/music', (_req, res) => {
+    res.json({ tracks: listMusicTracks() });
+  });
+
+  router.get('/api/music/:id/stream', async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+        res.status(400).json({ error: 'ID audio tidak valid.' });
+        return;
+      }
+
+      const track = getMusicTrackById(id);
+      if (!track || track.filename.startsWith('youtube:')) {
+        res.status(404).json({ error: 'Lagu tidak ditemukan.' });
+        return;
+      }
+
+      const filePath = resolveSafeAudioPath(track.filename);
+      if (!filePath) {
+        res.status(400).json({ error: 'Path audio tidak valid.' });
+        return;
+      }
+
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+      } catch {
+        res.status(404).json({ error: 'File audio tidak ditemukan di penyimpanan.' });
+        return;
+      }
+
+      const fileSize = stat.size;
+      const mimeType = track.mime_type || 'audio/mpeg';
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(fileSize - 1, Number.parseInt(match[2], 10)) : fileSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= fileSize) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        res.setHeader('Content-Type', mimeType);
+
+        const stream = fs.createReadStream(filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      res.setHeader('Content-Type', mimeType);
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      console.error('Stream audio error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Gagal memutar audio.' });
+      }
+    }
+  });
+
+  const handleStreamingAudioUpload = (req: AuthenticatedRequest, res: Response) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    const rawFilename = decodeHeaderValue(req.headers['x-audio-filename']) || 'lagu.mp3';
+    const rawTitle = decodeHeaderValue(req.headers['x-audio-title']);
+    const rawMime = String(req.headers['content-type'] || '');
+
+    const audioType = resolveAllowedAudioType(rawFilename, rawMime);
+    if (!audioType) {
+      res.status(400).json({
+        error: 'Format audio tidak didukung. Gunakan MP3, M4A, AAC, OGG, WAV, FLAC, atau WEBM.',
+      });
+      return;
+    }
+
+    const baseNameWithoutExt = path.basename(rawFilename, path.extname(rawFilename)).trim();
+    const cleanTitle = (rawTitle || baseNameWithoutExt || 'Lagu Latar')
+      .replace(/[\r\n\t]/g, ' ')
+      .trim()
+      .slice(0, 80);
+
+    const id = crypto.randomUUID();
+    const safeFilename = `${id}${audioType.ext}`;
+    const filePath = resolveSafeAudioPath(safeFilename);
+    if (!filePath) {
+      res.status(400).json({ error: 'Nama file tidak aman.' });
+      return;
+    }
+
+    const writeStream = fs.createWriteStream(filePath);
+    let sizeBytes = 0;
+    let finished = false;
+
+    const cleanupPartialFile = () => {
+      fs.promises.unlink(filePath).catch(() => {});
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      sizeBytes += chunk.length;
+    });
+
+    req.on('aborted', () => {
+      if (finished) return;
+      finished = true;
+      writeStream.destroy();
+      cleanupPartialFile();
+    });
+
+    req.on('error', (err) => {
+      if (finished) return;
+      finished = true;
+      console.error('Upload music stream read error:', err);
+      writeStream.destroy();
+      cleanupPartialFile();
+      if (!res.headersSent) {
+        res.status(400).json({ error: 'Koneksi terputus saat mengunggah audio.' });
+      }
+    });
+
+    writeStream.on('error', (err) => {
+      if (finished) return;
+      finished = true;
+      console.error('Upload music stream write error:', err);
+      cleanupPartialFile();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Gagal menyimpan file audio ke server.' });
+      }
+    });
+
+    writeStream.on('finish', () => {
+      if (finished) return;
+      finished = true;
+      if (sizeBytes === 0) {
+        cleanupPartialFile();
+        if (!res.headersSent) {
+          res.status(400).json({ error: 'File audio kosong atau tidak ada data yang dikirim.' });
+        }
+        return;
+      }
+
+      try {
+        const track = insertMusicTrack({
+          id,
+          title: cleanTitle || 'Lagu Latar',
+          filename: safeFilename,
+          mime_type: audioType.mime,
+          size_bytes: sizeBytes,
+          source_type: 'file',
+          youtube_id: null,
+          uploaded_by_id: req.user?.id ?? null,
+          uploaded_by_name: req.user?.display_name ?? null,
+        });
+        const tracks = listMusicTracks();
+        options.onMusicUpdated?.(tracks);
+        options.onOwnerDataChanged?.('music_uploaded');
+        if (!res.headersSent) {
+          res.status(201).json({ track, tracks });
+        }
+      } catch (err) {
+        console.error('Insert music track DB error:', err);
+        cleanupPartialFile();
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Gagal mencatat metadata lagu ke database.' });
+        }
+      }
+    });
+
+    req.pipe(writeStream);
+  };
+
+  // Hanya Owner yang dapat mengunggah atau menghapus musik latar (file audio & link YouTube)
+  router.post('/api/music/upload', requireAuth, requireOwner, handleStreamingAudioUpload);
+  router.post('/api/owner/music', requireAuth, requireOwner, handleStreamingAudioUpload);
+
+  router.post('/api/music/youtube', requireAuth, requireOwner, async (req: AuthenticatedRequest, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const customTitle =
+        typeof req.body?.title === 'string'
+          ? req.body.title.replace(/[\r\n\t]/g, ' ').trim().slice(0, 80)
+          : '';
+
+      const videoId = extractYoutubeVideoId(rawUrl);
+      if (videoId) {
+        const resolvedTitle = customTitle || (await fetchYoutubeTitle(videoId));
+        const id = crypto.randomUUID();
+        const safeFilename = `${id}.m4a`;
+        const filePath = resolveSafeAudioPath(safeFilename);
+
+        let storedAsFile = false;
+        let sizeBytes = 0;
+        let mimeType = 'audio/youtube';
+
+        if (filePath) {
+          const dl = await tryDownloadYoutubeAudio(videoId, filePath);
+          if (dl.ok && dl.sizeBytes > 0) {
+            storedAsFile = true;
+            sizeBytes = dl.sizeBytes;
+            mimeType = dl.mimeType;
+          }
+        }
+
+        const track = insertMusicTrack({
+          id,
+          title: resolvedTitle,
+          filename: storedAsFile ? safeFilename : `youtube:${videoId}`,
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+          source_type: storedAsFile ? 'file' : 'youtube',
+          youtube_id: videoId,
+          uploaded_by_id: req.user?.id ?? null,
+          uploaded_by_name: req.user?.display_name ?? null,
+        });
+
+        const tracks = listMusicTracks();
+        options.onMusicUpdated?.(tracks);
+        options.onOwnerDataChanged?.('music_youtube_uploaded');
+        res.status(201).json({
+          track,
+          tracks,
+          downloaded: storedAsFile,
+          mode: storedAsFile ? 'file' : 'youtube_stream',
+        });
+        return;
+      }
+
+      // Fallback: Link audio langsung (mis. https://.../lagu.mp3, .m4a, .ogg, .wav) -> download langsung ke server
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        res.status(400).json({
+          error:
+            'Link tidak valid. Tempel link YouTube atau link file audio langsung (.mp3, .m4a, .ogg, .wav).',
+        });
+        return;
+      }
+
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        res.status(400).json({ error: 'Protokol link harus http atau https.' });
+        return;
+      }
+
+      const hostname = parsedUrl.hostname.toLowerCase();
+      if (
+        hostname === 'localhost' ||
+        hostname === '::1' ||
+        hostname.endsWith('.local') ||
+        /^127\./.test(hostname) ||
+        /^10\./.test(hostname) ||
+        /^192\.168\./.test(hostname) ||
+        /^169\.254\./.test(hostname) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)
+      ) {
+        res.status(400).json({ error: 'Host URL lokal/privat tidak diizinkan.' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
+      let dlRes: globalThis.Response;
+      try {
+        dlRes = await fetch(parsedUrl.toString(), {
+          signal: controller.signal,
+          redirect: 'follow',
+          headers: { 'User-Agent': 'luthfigame-audio-fetcher/1.0' },
+        });
+      } catch {
+        clearTimeout(timeoutId);
+        res.status(400).json({ error: 'Gagal mengakses link audio tersebut.' });
+        return;
+      }
+      clearTimeout(timeoutId);
+
+      if (!dlRes.ok || !dlRes.body) {
+        res.status(400).json({
+          error: `Link audio mengembalikan status ${dlRes.status}. Pastikan link mengarah langsung ke file audio.`,
+        });
+        return;
+      }
+
+      const respMime = dlRes.headers.get('content-type') || '';
+      const urlFilename = path.basename(parsedUrl.pathname) || 'lagu.mp3';
+      const audioType = resolveAllowedAudioType(urlFilename, respMime);
+      if (!audioType) {
+        res.status(400).json({
+          error:
+            'Link bukan file audio yang didukung (MP3, M4A, AAC, OGG, WAV, FLAC, WEBM) dan bukan link YouTube.',
+        });
+        return;
+      }
+
+      const id = crypto.randomUUID();
+      const safeFilename = `${id}${audioType.ext}`;
+      const filePath = resolveSafeAudioPath(safeFilename);
+      if (!filePath) {
+        res.status(400).json({ error: 'Path penyimpanan tidak aman.' });
+        return;
+      }
+
+      const MAX_URL_BYTES = 80 * 1024 * 1024;
+      const reader = dlRes.body.getReader();
+      const writeStream = fs.createWriteStream(filePath);
+      let sizeBytes = 0;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            sizeBytes += value.byteLength;
+            if (sizeBytes > MAX_URL_BYTES) {
+              throw new Error('FILE_TOO_LARGE');
+            }
+            if (!writeStream.write(value)) {
+              await new Promise<void>((resolve) => writeStream.once('drain', resolve));
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          writeStream.end(() => resolve());
+          writeStream.on('error', reject);
+        });
+      } catch (err) {
+        writeStream.destroy();
+        await fs.promises.unlink(filePath).catch(() => {});
+        const msg =
+          err instanceof Error && err.message === 'FILE_TOO_LARGE'
+            ? 'Ukuran file dari link melebihi batas 80 MB.'
+            : 'Gagal mengunduh file audio dari link.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+
+      if (sizeBytes === 0) {
+        await fs.promises.unlink(filePath).catch(() => {});
+        res.status(400).json({ error: 'File audio dari link kosong.' });
+        return;
+      }
+
+      const rawBase = path.basename(urlFilename, path.extname(urlFilename)).replace(/[_-]+/g, ' ').trim();
+      const resolvedTitle = (customTitle || decodeURIComponent(rawBase || '') || 'Lagu URL')
+        .replace(/[\r\n\t]/g, ' ')
+        .trim()
+        .slice(0, 80);
+
+      const track = insertMusicTrack({
+        id,
+        title: resolvedTitle || 'Lagu URL',
+        filename: safeFilename,
+        mime_type: audioType.mime,
+        size_bytes: sizeBytes,
+        source_type: 'file',
+        youtube_id: null,
+        uploaded_by_id: req.user?.id ?? null,
+        uploaded_by_name: req.user?.display_name ?? null,
+      });
+
+      const tracks = listMusicTracks();
+      options.onMusicUpdated?.(tracks);
+      options.onOwnerDataChanged?.('music_url_downloaded');
+      res.status(201).json({
+        track,
+        tracks,
+        downloaded: true,
+        mode: 'file',
+      });
+    } catch (err) {
+      console.error('Music link import error:', err);
+      res.status(500).json({ error: 'Gagal menambahkan lagu dari link.' });
+    }
+  });
+
+  router.delete('/api/music/:id', requireAuth, requireOwner, async (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      res.status(400).json({ error: 'ID lagu tidak valid.' });
+      return;
+    }
+
+    const track = getMusicTrackById(id);
+    if (!track) {
+      res.status(404).json({ error: 'Lagu tidak ditemukan.' });
+      return;
+    }
+
+    if (!track.filename.startsWith('youtube:')) {
+      const filePath = resolveSafeAudioPath(track.filename);
+      if (filePath) {
+        await fs.promises.unlink(filePath).catch(() => {});
+      }
+    }
+
+    deleteMusicTrack(id);
+    const tracks = listMusicTracks();
+    options.onMusicUpdated?.(tracks);
+    options.onOwnerDataChanged?.('music_deleted');
+    res.json({ ok: true, tracks });
+  });
+
+  router.patch('/api/owner/music/:id', requireAuth, requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      res.status(400).json({ error: 'ID lagu tidak valid.' });
+      return;
+    }
+    const cleanTitle =
+      typeof req.body?.title === 'string'
+        ? req.body.title.replace(/[\r\n\t]/g, ' ').trim().slice(0, 80)
+        : '';
+    if (!cleanTitle) {
+      res.status(400).json({ error: 'Judul lagu tidak boleh kosong.' });
+      return;
+    }
+
+    const updated = renameMusicTrack(id, cleanTitle);
+    if (!updated) {
+      res.status(404).json({ error: 'Lagu tidak ditemukan.' });
+      return;
+    }
+    const tracks = listMusicTracks();
+    options.onMusicUpdated?.(tracks);
+    options.onOwnerDataChanged?.('music_renamed');
+    res.json({ track: updated, tracks });
+  });
+
+  router.delete('/api/owner/music/:id', requireAuth, requireOwner, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      res.status(400).json({ error: 'ID lagu tidak valid.' });
+      return;
+    }
+
+    const track = getMusicTrackById(id);
+    if (!track) {
+      res.status(404).json({ error: 'Lagu tidak ditemukan.' });
+      return;
+    }
+
+    if (!track.filename.startsWith('youtube:')) {
+      const filePath = resolveSafeAudioPath(track.filename);
+      if (filePath) {
+        try {
+          await fs.promises.unlink(filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            console.error('Failed to unlink audio file:', err);
+          }
+        }
+      }
+    }
+
+    deleteMusicTrack(id);
+    const tracks = listMusicTracks();
+    options.onMusicUpdated?.(tracks);
+    options.onOwnerDataChanged?.('music_deleted');
+    res.json({ ok: true, tracks });
   });
 
   return router;

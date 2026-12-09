@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { PublicUserInfo } from '../shared/gameTypes.ts';
+import { LeaderboardData, LeaderboardEntry, MusicTrackItem, PublicUserInfo } from '../shared/gameTypes.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
@@ -34,7 +34,8 @@ db.exec(`
     equipped_decal TEXT NOT NULL DEFAULT 'crown_8',
     created_at TEXT NOT NULL,
     last_login_at TEXT NOT NULL,
-    login_count INTEGER NOT NULL DEFAULT 1
+    login_count INTEGER NOT NULL DEFAULT 1,
+    play_seconds INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS login_logs (
@@ -63,6 +64,16 @@ db.exec(`
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS music_tracks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
 `);
 
 // Safe migration for existing database files missing points/shop/avatar columns
@@ -78,10 +89,26 @@ const columnMigrations: Array<[string, string]> = [
   ['equipped_cue', `TEXT NOT NULL DEFAULT 'classic'`],
   ['equipped_table', `TEXT NOT NULL DEFAULT 'emerald_classic'`],
   ['equipped_decal', `TEXT NOT NULL DEFAULT 'crown_8'`],
+  ['play_seconds', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 for (const [colName, colDef] of columnMigrations) {
   if (!existingCols.has(colName)) {
     db.exec(`ALTER TABLE users ADD COLUMN ${colName} ${colDef}`);
+  }
+}
+
+const existingMusicCols = new Set(
+  (db.prepare('PRAGMA table_info(music_tracks)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+const musicColumnMigrations: Array<[string, string]> = [
+  ['source_type', `TEXT NOT NULL DEFAULT 'file'`],
+  ['youtube_id', 'TEXT'],
+  ['uploaded_by_id', 'TEXT'],
+  ['uploaded_by_name', 'TEXT'],
+];
+for (const [colName, colDef] of musicColumnMigrations) {
+  if (!existingMusicCols.has(colName)) {
+    db.exec(`ALTER TABLE music_tracks ADD COLUMN ${colName} ${colDef}`);
   }
 }
 
@@ -120,6 +147,7 @@ export interface DbUser {
   created_at: string;
   last_login_at: string;
   login_count: number;
+  play_seconds?: number;
 }
 
 export type PublicUser = PublicUserInfo;
@@ -154,7 +182,42 @@ export function toPublicUser(user: DbUser): PublicUser {
     created_at: user.created_at,
     last_login_at: user.last_login_at,
     login_count: user.login_count,
+    play_seconds: typeof user.play_seconds === 'number' ? user.play_seconds : 0,
   };
+}
+
+export function addUserPlayTime(userId: string, addedSeconds: number): void {
+  const cleanSec = Math.max(0, Math.floor(addedSeconds));
+  if (cleanSec <= 0) return;
+  db.prepare('UPDATE users SET play_seconds = COALESCE(play_seconds, 0) + ? WHERE id = ?').run(
+    cleanSec,
+    userId
+  );
+}
+
+export function getLeaderboard(limit = 10): LeaderboardData {
+  const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
+  const topPlayTime = db
+    .prepare(
+      `SELECT id, username, display_name, avatar_color, avatar_url, points, COALESCE(play_seconds, 0) AS play_seconds
+       FROM users
+       WHERE id NOT LIKE 'bot_%'
+       ORDER BY COALESCE(play_seconds, 0) DESC, points DESC, last_login_at DESC
+       LIMIT ?`
+    )
+    .all(safeLimit) as LeaderboardEntry[];
+
+  const topPoints = db
+    .prepare(
+      `SELECT id, username, display_name, avatar_color, avatar_url, points, COALESCE(play_seconds, 0) AS play_seconds
+       FROM users
+       WHERE id NOT LIKE 'bot_%'
+       ORDER BY points DESC, COALESCE(play_seconds, 0) DESC, last_login_at DESC
+       LIMIT ?`
+    )
+    .all(safeLimit) as LeaderboardEntry[];
+
+  return { topPlayTime, topPoints };
 }
 
 export function getPublicUserById(userId: string): PublicUser | null {
@@ -343,4 +406,103 @@ export function hasOwnerAccount(): boolean {
     .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'owner'")
     .get() as { cnt: number };
   return row.cnt > 0;
+}
+
+interface DbMusicTrackRow {
+  id: string;
+  title: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sort_order: number;
+  source_type?: string | null;
+  youtube_id?: string | null;
+  uploaded_by_id?: string | null;
+  uploaded_by_name?: string | null;
+  created_at: string;
+}
+
+function toMusicTrackItem(row: DbMusicTrackRow): MusicTrackItem {
+  const sourceType = row.source_type === 'youtube' ? 'youtube' : 'file';
+  const youtubeId = row.youtube_id ?? null;
+  const isYoutubeStream = sourceType === 'youtube' && youtubeId && row.filename.startsWith('youtube:');
+  return {
+    id: row.id,
+    title: row.title,
+    filename: row.filename,
+    mime_type: row.mime_type,
+    size_bytes: row.size_bytes,
+    url: isYoutubeStream
+      ? `youtube://${youtubeId}`
+      : `/api/music/${encodeURIComponent(row.id)}/stream`,
+    source_type: sourceType,
+    youtube_id: youtubeId,
+    uploaded_by_id: row.uploaded_by_id ?? null,
+    uploaded_by_name: row.uploaded_by_name ?? null,
+    created_at: row.created_at,
+  };
+}
+
+export function listMusicTracks(): MusicTrackItem[] {
+  const rows = db
+    .prepare('SELECT * FROM music_tracks ORDER BY sort_order ASC, created_at ASC')
+    .all() as DbMusicTrackRow[];
+  return rows.map(toMusicTrackItem);
+}
+
+export function getMusicTrackById(id: string): MusicTrackItem | null {
+  const row = db
+    .prepare('SELECT * FROM music_tracks WHERE id = ?')
+    .get(id) as DbMusicTrackRow | undefined;
+  return row ? toMusicTrackItem(row) : null;
+}
+
+export function insertMusicTrack(params: {
+  id: string;
+  title: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  source_type?: 'file' | 'youtube';
+  youtube_id?: string | null;
+  uploaded_by_id?: string | null;
+  uploaded_by_name?: string | null;
+}): MusicTrackItem {
+  const maxRow = db
+    .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM music_tracks')
+    .get() as { max_order: number };
+  const nextOrder = (maxRow?.max_order ?? 0) + 1;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO music_tracks (id, title, filename, mime_type, size_bytes, sort_order, source_type, youtube_id, uploaded_by_id, uploaded_by_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.id,
+    params.title,
+    params.filename,
+    params.mime_type,
+    params.size_bytes,
+    nextOrder,
+    params.source_type ?? 'file',
+    params.youtube_id ?? null,
+    params.uploaded_by_id ?? null,
+    params.uploaded_by_name ?? null,
+    now
+  );
+
+  const inserted = db
+    .prepare('SELECT * FROM music_tracks WHERE id = ?')
+    .get(params.id) as DbMusicTrackRow;
+  return toMusicTrackItem(inserted);
+}
+
+export function renameMusicTrack(id: string, title: string): MusicTrackItem | null {
+  const res = db.prepare('UPDATE music_tracks SET title = ? WHERE id = ?').run(title, id);
+  if (res.changes === 0) return null;
+  return getMusicTrackById(id);
+}
+
+export function deleteMusicTrack(id: string): boolean {
+  const res = db.prepare('DELETE FROM music_tracks WHERE id = ?').run(id);
+  return res.changes > 0;
 }

@@ -13,10 +13,13 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Minus,
   Monitor,
   Music,
   Palette,
   Play,
+  Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   Settings,
@@ -24,12 +27,15 @@ import {
   Smartphone,
   Smile,
   Sparkles,
+  ThumbsUp,
   Trophy,
+  Users,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
+  ChessMode,
   EmoteEvent,
   GAME_EMOTES,
   GraphicsQuality,
@@ -46,11 +52,22 @@ import { Ludo3DGame } from '../games/Ludo3DGame';
 import { Monopoly3DGame } from '../games/Monopoly3DGame';
 import { Pool3DGame } from '../games/Pool3DGame';
 import { QiuQiuGame } from '../games/QiuQiuGame';
+import { SambungKataGame } from '../games/SambungKataGame';
 import { SnakesLadders3DGame } from '../games/SnakesLadders3DGame';
-import { startCalmMusic, stopCalmMusic } from '../utils/soundFx';
+import { TebakKataGame } from '../games/TebakKataGame';
+import { TtsGame } from '../games/TtsGame';
+import { getMusicPlayerState, setMusicVolume, subscribeMusicChange } from '../utils/soundFx';
 import { HowToPlayModal } from './GameOverlayChrome';
 import { PlayerAvatar } from './PlayerAvatar';
 import { PoolShopModal } from './PoolShopModal';
+
+function formatMusicDuration(totalSec: number): string {
+  if (!Number.isFinite(totalSec) || totalSec <= 0) return '00:00';
+  const s = Math.floor(totalSec);
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
 
 interface GameRoomViewProps {
   room: RoomSnapshot;
@@ -60,13 +77,18 @@ interface GameRoomViewProps {
   micEnabled: boolean;
   speakerMuted: boolean;
   micError: string | null;
+  musicOn: boolean;
   activeEmotes: EmoteEvent[];
   onChangeGraphics: (q: GraphicsQuality) => void;
   onUserUpdated: (user: PublicUserInfo) => void;
-  onConfigPool: (poolMode: PoolMode, betAmount: number) => void;
+  onConfigPool: (poolMode: PoolMode, betAmount: number, maxPlayers?: number) => void;
+  onConfigChess: (chessMode: ChessMode, maxPlayers?: number) => void;
   onConfigSlots: (maxPlayers?: number, betAmount?: number) => void;
   onToggleMic: () => void;
   onToggleSpeaker: () => void;
+  onToggleMusic: () => void;
+  onOpenMusicPanel: () => void;
+  onVoteSkipMusic: () => void;
   onAddBot: () => void;
   onStartGame: () => void;
   onLeaveRoom: () => void;
@@ -74,17 +96,21 @@ interface GameRoomViewProps {
   onSetPawnColor: (color: string) => void;
   onSendChat: (text: string) => void;
   onSendEmote: (emoji: string, label: string) => void;
+  onResyncRoom: () => void;
 }
 
 const GAME_LABELS: Record<RoomSnapshot['gameType'], string> = {
   pool: '8 / 9 Ball & Turnamen Pool',
-  chess: 'Catur 3D (2 Pemain)',
+  chess: 'Catur 3D & Turnamen',
   ludo: 'Ludo 3D',
   monopoly: 'Monopoly 3D (2 Pemain)',
   snakes: 'Ular Tangga 3D',
   gaple: 'Gaple Domino',
   qiuqiu: 'Domino Qiu Qiu',
   cangkul: 'Kartu Remi Cangkul',
+  sambungkata: 'Sambung Kata',
+  tebakkata: 'Tebak Kata',
+  tts: 'Teka-Teki Silang (TTS)',
 };
 
 export const GameRoomView: React.FC<GameRoomViewProps> = ({
@@ -95,13 +121,18 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   micEnabled,
   speakerMuted,
   micError,
+  musicOn,
   activeEmotes,
   onChangeGraphics,
   onUserUpdated,
   onConfigPool,
+  onConfigChess,
   onConfigSlots,
   onToggleMic,
   onToggleSpeaker,
+  onToggleMusic,
+  onOpenMusicPanel,
+  onVoteSkipMusic,
   onAddBot,
   onStartGame,
   onLeaveRoom,
@@ -109,6 +140,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   onSetPawnColor,
   onSendChat,
   onSendEmote,
+  onResyncRoom,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -120,11 +152,21 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   const [guideOpen, setGuideOpen] = useState(false);
   const [isFirstTutorial, setIsFirstTutorial] = useState(false);
   const [hintSignal, setHintSignal] = useState(0);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [refreshNotice, setRefreshNotice] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
 
   const [chatInput, setChatInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [musicOn, setMusicOn] = useState(true);
+  const [musicState, setMusicState] = useState(() => getMusicPlayerState());
+
+  useEffect(() => {
+    setMusicState(getMusicPlayerState());
+    return subscribeMusicChange(() => {
+      setMusicState(getMusicPlayerState());
+    });
+  }, []);
 
   const [easyMode, setEasyMode] = useState<boolean>(() => {
     try {
@@ -178,22 +220,6 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
       return next;
     });
   };
-
-  // Nyalakan musik santai otomatis saat berada di ruang permainan
-  useEffect(() => {
-    if (musicOn) startCalmMusic();
-    else stopCalmMusic();
-    return () => stopCalmMusic();
-  }, [musicOn]);
-
-  useEffect(() => {
-    if (!musicOn) return;
-    const resume = () => {
-      if (musicOn) startCalmMusic();
-    };
-    window.addEventListener('pointerdown', resume, { once: true });
-    return () => window.removeEventListener('pointerdown', resume);
-  }, [musicOn]);
 
   const handleToggleOrientation = () => {
     const next = viewMode === 'landscape' ? 'portrait' : 'landscape';
@@ -258,20 +284,41 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
     setAudioOpen(false);
   };
 
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleInGameRefresh = () => {
+    closeAllMenus();
+    setGuideOpen(false);
+    setShopOpen(false);
+    setRefreshKey((k) => k + 1);
+    onResyncRoom();
+    setRefreshNotice(true);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshNotice(false);
+      refreshTimerRef.current = null;
+    }, 1600);
+  };
+
   const visibleFeedMessages = room.chatMessages.slice(chatComposerOpen ? -4 : -2);
 
   return (
     <div className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-black select-none">
-      {/* iOS Control Bar Terpadu di Atas Layar */}
-      <header className="relative z-30 flex shrink-0 items-center justify-between gap-1.5 border-b border-white/10 bg-[#1c1c1e]/95 px-2.5 py-1.5 overflow-x-auto">
-        <div className="flex items-center gap-1.5 shrink-0">
+      {/* Top Bar Rapi: Keluar & Main Menu Bar di kiri, Open Mic di samping Chat di kanan */}
+      <header className="relative z-40 flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#1c1c1e]/95 px-2.5 py-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
-            onClick={() => {
-              stopCalmMusic();
-              onLeaveRoom();
-            }}
-            className="ios-tap flex min-h-[42px] items-center justify-center gap-1.5 rounded-full border border-[#ff453a]/40 bg-[#ff453a]/15 px-3.5 text-xs font-bold text-[#ff6961] hover:bg-[#ff453a]/25 transition-colors whitespace-nowrap"
+            onClick={onLeaveRoom}
+            className="ios-tap flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border border-[#ff453a]/40 bg-[#ff453a]/15 px-3 text-xs font-bold text-[#ff6961] hover:bg-[#ff453a]/25 transition-colors whitespace-nowrap"
             title="Keluar dari Game ke Lobi"
           >
             <LogOut className="h-4 w-4" />
@@ -285,100 +332,49 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               closeAllMenus();
               setMenuOpen(next);
             }}
-            className="ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border border-white/10 bg-[#2c2c2e] px-3 text-xs font-semibold text-white hover:bg-[#3a3a3c] transition-colors"
-            title="Menu Room & Pemain"
-          >
-            {menuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
-            <span className="hidden sm:inline">Menu</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              closeAllMenus();
-              setGuideOpen(true);
-            }}
-            className="ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border border-white/10 bg-[#2c2c2e] px-3 text-xs font-semibold text-white hover:bg-[#3a3a3c] transition-colors"
-            title="Cara Main"
-          >
-            <BookOpen className="h-4 w-4 text-[#0a84ff]" />
-            <span className="hidden md:inline">Aturan</span>
-          </button>
-
-          {room.gameType === 'pool' && (
-            <button
-              type="button"
-              onClick={() => {
-                closeAllMenus();
-                setShopOpen(true);
-              }}
-              className="ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border border-[#ff9f0a]/35 bg-[#2c2c2e] px-3 text-xs font-semibold text-[#ff9f0a] hover:bg-[#3a3a3c] transition-colors"
-              title="Toko Stik & Meja Biliar"
-            >
-              <ShoppingBag className="h-4 w-4" />
-              <span className="hidden md:inline">Toko</span>
-            </button>
-          )}
-        </div>
-
-        {/* Bagian Kanan Control Bar: Hint, Mode Mudah, Pengaturan, Suara, Chat */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {room.status === 'playing' && (
-            <button
-              type="button"
-              onClick={() => setHintSignal((n) => n + 1)}
-              className="ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border border-[#ff9f0a]/35 bg-[#2c2c2e] px-3 text-xs font-semibold text-[#ff9f0a] hover:bg-[#3a3a3c] transition-colors"
-              title="Saran Langkah (Hint)"
-            >
-              <Lightbulb className="h-4 w-4" />
-              <span className="hidden sm:inline">Hint</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={handleToggleEasyMode}
-            className={`ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border px-3 text-xs font-semibold transition-colors ${
-              easyMode
-                ? 'border-[#30d158]/50 bg-[#30d158]/20 text-[#30d158]'
-                : 'border-white/10 bg-[#2c2c2e] text-white/85 hover:bg-[#3a3a3c]'
-            }`}
-            title="Mode Mudah (Petunjuk Otomatis)"
-          >
-            <Sparkles className="h-4 w-4" />
-            <span className="hidden sm:inline">Mudah</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !settingsOpen;
-              closeAllMenus();
-              setSettingsOpen(next);
-            }}
-            className="ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border border-white/10 bg-[#2c2c2e] px-3 text-xs font-semibold text-white hover:bg-[#3a3a3c] transition-colors"
-            title="Pengaturan Grafik & Layar"
-          >
-            <Settings className="h-4 w-4 text-[#0a84ff]" />
-            <span className="hidden lg:inline">Pengaturan</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !audioOpen;
-              closeAllMenus();
-              setAudioOpen(next);
-            }}
-            className={`ios-tap flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border px-3 text-xs font-semibold transition-colors ${
-              micEnabled
-                ? 'border-[#30d158] bg-[#30d158] text-black'
+            className={`ios-tap flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+              menuOpen
+                ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
                 : 'border-white/10 bg-[#2c2c2e] text-white hover:bg-[#3a3a3c]'
             }`}
-            title="Suara, Open Mic & Musik"
+            title="Buka Main Menu Bar (Aturan, Hint, Mudah, Pengaturan, Musik)"
           >
-            {micEnabled ? <Mic className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-            <span className="hidden lg:inline">Suara</span>
+            {menuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            <span>Menu</span>
+          </button>
+
+          <div className="hidden md:flex items-center gap-2 pl-1 min-w-0 text-xs text-white/75">
+            <span className="truncate font-semibold text-white">{GAME_LABELS[room.gameType]}</span>
+            <span className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono-num text-[10px] text-sky-300">
+              #{room.id}
+            </span>
+          </div>
+        </div>
+
+        {/* Bagian Kanan Top Bar: Refresh tepat di samping Open Mic & Chat */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleInGameRefresh}
+            className="ios-tap flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-3 text-xs font-bold text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap"
+            title="Segarkan permainan tanpa keluar dari meja"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMic}
+            className={`ios-tap flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-bold transition-colors whitespace-nowrap ${
+              micEnabled
+                ? 'border-[#30d158] bg-[#30d158] text-black shadow-sm'
+                : 'border-white/15 bg-[#2c2c2e] text-white/90 hover:bg-[#3a3a3c]'
+            }`}
+            title={micEnabled ? 'Matikan Open Mic' : 'Nyalakan Open Mic'}
+          >
+            {micEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4 text-white/75" />}
+            <span>{micEnabled ? 'Mic ON' : 'Mic'}</span>
           </button>
 
           <button
@@ -388,15 +384,15 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               setShowLiveChatFeed(true);
               setChatComposerOpen((o) => !o);
             }}
-            className={`ios-tap relative flex min-h-[42px] min-w-[42px] items-center justify-center gap-1 rounded-full border px-3 text-xs font-semibold transition-colors ${
+            className={`ios-tap relative flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border px-3.5 text-xs font-bold transition-colors whitespace-nowrap ${
               chatComposerOpen
                 ? 'border-[#0a84ff] bg-[#0a84ff] text-white'
-                : 'border-white/10 bg-[#2c2c2e] text-white hover:bg-[#3a3a3c]'
+                : 'border-white/15 bg-[#2c2c2e] text-white hover:bg-[#3a3a3c]'
             }`}
-            title="Chat & Emote"
+            title="Ketik Chat & Emote di Atas"
           >
             <MessageSquare className="h-4 w-4" />
-            <span className="hidden sm:inline">Chat</span>
+            <span>Chat</span>
             {unreadCount > 0 && !chatComposerOpen && (
               <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#ff453a] px-1 font-mono-num text-[10px] font-bold text-white">
                 {unreadCount > 9 ? '9+' : unreadCount}
@@ -406,9 +402,75 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
         </div>
       </header>
 
-      {/* Panel Dropdown Menu Room */}
+      {/* Bar Ketik Chat & Emote di ATAS Layar (tepat di bawah Top Bar) */}
+      {chatComposerOpen && (
+        <div className="z-30 shrink-0 border-b border-white/10 bg-[#141722] px-2.5 py-2 text-white shadow-lg">
+          {showLiveChatFeed && visibleFeedMessages.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] max-h-12 overflow-y-auto">
+              {visibleFeedMessages.slice(-3).map((m) => (
+                <div key={m.id} className="flex items-center gap-1 min-w-0">
+                  <span className="font-bold shrink-0" style={{ color: m.senderColor || '#fbbf24' }}>
+                    {m.senderName}:
+                  </span>
+                  <span className={m.isEmote ? 'text-amber-300 font-semibold' : 'text-white/90 truncate max-w-[180px]'}>
+                    {m.text}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
+            {GAME_EMOTES.map((em) => (
+              <button
+                key={em.emoji}
+                type="button"
+                title={em.label}
+                onClick={() => onSendEmote(em.emoji, em.label)}
+                className="shrink-0 rounded-lg border border-white/10 bg-[#1e2334] px-2 py-1 text-xs hover:border-amber-400"
+              >
+                {em.emoji}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={handleChatSubmit} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              maxLength={220}
+              placeholder="Ketik pesan chat di sini..."
+              className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#0f131f] px-3 py-2 text-xs text-white outline-none focus:border-amber-400"
+            />
+            <button
+              type="submit"
+              className="flex min-h-[38px] min-w-[40px] items-center justify-center rounded-lg bg-amber-500 text-black font-bold"
+              title="Kirim"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setChatComposerOpen(false)}
+              className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-white/15 text-white/75 hover:text-white"
+              title="Tutup chat"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {(menuOpen || settingsOpen || audioOpen) && (
+        <div
+          aria-hidden="true"
+          onClick={closeAllMenus}
+          className="fixed inset-0 z-30"
+        />
+      )}
+
+      {/* Main Menu Bar Dropdown Terpadu */}
       {menuOpen && (
-        <div className="surface-card absolute left-2.5 top-16 z-40 w-72 max-w-[calc(100vw-20px)] rounded-2xl p-4 shadow-2xl space-y-3">
+        <div className="surface-card absolute left-2.5 top-14 z-40 w-80 max-w-[calc(100vw-20px)] max-h-[82vh] overflow-y-auto rounded-2xl p-4 shadow-2xl space-y-3.5">
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
             <div>
               <div className="text-sm font-bold">{GAME_LABELS[room.gameType]}</div>
@@ -428,8 +490,93 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               className="flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-semibold"
             >
               {showLiveChatFeed ? <Eye className="h-3.5 w-3.5 text-emerald-400" /> : <EyeOff className="h-3.5 w-3.5" />}
-              {showLiveChatFeed ? 'Feed Chat ON' : 'Feed Chat OFF'}
+              {showLiveChatFeed ? 'Feed ON' : 'Feed OFF'}
             </button>
+          </div>
+
+          {/* Menu Utama Kontrol Permainan */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+              Main Menu Bar
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllMenus();
+                  setGuideOpen(true);
+                }}
+                className="ios-tap flex min-h-[40px] items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold hover:border-[var(--accent)]"
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#0a84ff]" />
+                <span>Aturan</span>
+              </button>
+
+              {room.status === 'playing' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setHintSignal((n) => n + 1);
+                  }}
+                  className="ios-tap flex min-h-[40px] items-center gap-2 rounded-xl border border-[#ff9f0a]/35 bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[#ff9f0a] hover:border-[#ff9f0a]"
+                >
+                  <Lightbulb className="h-3.5 w-3.5 shrink-0" />
+                  <span>Hint / Saran</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleToggleEasyMode}
+                className={`ios-tap flex min-h-[40px] items-center gap-2 rounded-xl border px-3 text-xs font-semibold ${
+                  easyMode
+                    ? 'border-[#30d158]/50 bg-[#30d158]/20 text-[#30d158]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)]'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>Mudah: {easyMode ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllMenus();
+                  setSettingsOpen(true);
+                }}
+                className="ios-tap flex min-h-[40px] items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold hover:border-[var(--accent)]"
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0 text-[#0a84ff]" />
+                <span>Pengaturan</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllMenus();
+                  setAudioOpen(true);
+                }}
+                className="ios-tap flex min-h-[40px] items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold hover:border-[var(--accent)]"
+              >
+                <Volume2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>Suara &amp; Musik</span>
+              </button>
+
+              {room.gameType === 'pool' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllMenus();
+                    setShopOpen(true);
+                  }}
+                  className="col-span-2 ios-tap flex min-h-[40px] items-center justify-center gap-2 rounded-xl border border-[#ff9f0a]/40 bg-[#ff9f0a]/15 px-3 text-xs font-bold text-[#ff9f0a] hover:bg-[#ff9f0a]/25"
+                >
+                  <ShoppingBag className="h-3.5 w-3.5 shrink-0" />
+                  <span>Toko Stik &amp; Meja Pool</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -520,8 +667,20 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
 
       {/* Panel Pengaturan (Grafik & Orientasi) */}
       {settingsOpen && (
-        <div className="surface-card absolute right-2.5 top-16 z-40 w-64 rounded-2xl p-4 shadow-2xl space-y-3">
-          <div className="text-xs font-bold text-[var(--accent)]">Pengaturan Permainan</div>
+        <div className="surface-card absolute left-2.5 top-14 z-40 w-64 rounded-2xl p-4 shadow-2xl space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-bold text-[var(--accent)]">Pengaturan Permainan</div>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsOpen(false);
+                setMenuOpen(true);
+              }}
+              className="text-[11px] font-semibold text-[var(--text-secondary)] hover:text-white"
+            >
+              Menu
+            </button>
+          </div>
 
           <button
             type="button"
@@ -559,8 +718,20 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
 
       {/* Panel Suara & Musik */}
       {audioOpen && (
-        <div className="surface-card absolute right-2.5 top-16 z-40 w-64 rounded-2xl p-4 shadow-2xl space-y-2.5">
-          <div className="text-xs font-bold text-[var(--accent)]">Kontrol Suara & Musik</div>
+        <div className="surface-card absolute left-2.5 top-14 z-40 w-64 rounded-2xl p-4 shadow-2xl space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-bold text-[var(--accent)]">Kontrol Suara & Musik</div>
+            <button
+              type="button"
+              onClick={() => {
+                setAudioOpen(false);
+                setMenuOpen(true);
+              }}
+              className="text-[11px] font-semibold text-[var(--text-secondary)] hover:text-white"
+            >
+              Menu
+            </button>
+          </div>
 
           <button
             type="button"
@@ -592,7 +763,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setMusicOn((m) => !m)}
+            onClick={onToggleMusic}
             className={`flex min-h-[44px] w-full items-center justify-between rounded-xl border px-3 text-xs font-semibold transition-colors ${
               musicOn
                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
@@ -601,10 +772,104 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
           >
             <span className="flex items-center gap-2">
               <Music className="h-4 w-4" />
-              Musik Santai
+              Musik Upload
             </span>
             <span>{musicOn ? 'ON' : 'OFF'}</span>
           </button>
+
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2.5 space-y-2">
+            {musicState.currentTrack ? (
+              <>
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate font-semibold text-[var(--text-primary)]">
+                    {musicState.currentTrack.title}
+                  </span>
+                  <span className="shrink-0 font-mono-num text-[10px] text-[var(--text-secondary)]">
+                    {musicState.currentIndex + 1}/{musicState.tracks.length}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-mono-num text-[var(--text-secondary)]">
+                    <span>{formatMusicDuration(musicState.currentTimeSec)}</span>
+                    <span>
+                      {musicState.durationSec > 0
+                        ? formatMusicDuration(musicState.durationSec)
+                        : '--:--'}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                      style={{
+                        width: `${
+                          musicState.durationSec > 0
+                            ? Math.min(100, Math.round((musicState.currentTimeSec / musicState.durationSec) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-surface)] px-2 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMusicVolume(musicState.volume > 0 ? 0 : 0.6)}
+                    className="text-[var(--text-secondary)] hover:text-white"
+                    title="Bisukan / Nyalakan Musik"
+                  >
+                    {musicState.volume <= 0 ? (
+                      <VolumeX className="h-3.5 w-3.5 text-red-400" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(musicState.volume * 100)}
+                    onChange={(e) => setMusicVolume(Number(e.target.value) / 100)}
+                    aria-label="Volume musik"
+                    className="h-1 flex-1 cursor-pointer accent-[var(--accent)]"
+                  />
+                  <span className="w-8 text-right font-mono-num text-[10px] font-bold text-[var(--text-primary)]">
+                    {Math.round(musicState.volume * 100)}%
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onVoteSkipMusic}
+                  className={`flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border text-[11px] font-bold transition-colors ${
+                    musicState.syncState.skipVotes.includes(user.id)
+                      ? 'border-amber-500 bg-amber-500 text-black'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--accent)]'
+                  }`}
+                >
+                  <ThumbsUp className="h-3.5 w-3.5" />
+                  <span>
+                    Vote Skip ({musicState.syncState.skipVotes.length}/
+                    {musicState.syncState.skipThreshold})
+                  </span>
+                </button>
+              </>
+            ) : (
+              <div className="text-center text-[11px] text-[var(--text-secondary)]">
+                Belum ada lagu diunggah Owner
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setAudioOpen(false);
+                onOpenMusicPanel();
+              }}
+              className="flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-[11px] font-bold text-[var(--accent-fg)]"
+            >
+              <Music className="h-3.5 w-3.5" />
+              <span>Panel Musik &amp; Request Lagu</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -623,6 +888,11 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               : 'relative h-full w-full overflow-hidden bg-[#06080c]'
           }
         >
+          {refreshNotice && (
+            <div className="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded-xl border border-emerald-400/40 bg-emerald-950/90 px-3 py-1.5 text-xs font-semibold text-emerald-200 shadow-lg whitespace-nowrap">
+              Game disegarkan tanpa keluar meja
+            </div>
+          )}
           {/* Notifikasi pesan masuk super ringkas & tembus klik agar tidak menutupi game */}
           {room.status === 'playing' && showLiveChatFeed && chatToastVisible && !chatComposerOpen && visibleFeedMessages.length > 0 && (
             <div className="pointer-events-none absolute right-2 top-2 z-20 flex flex-col gap-1 w-[min(52vw,200px)] rounded-xl bg-black/55 px-2 py-1 drop-shadow">
@@ -683,7 +953,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                 {room.gameType === 'pool' && (
                   <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-2.5">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-[var(--text-secondary)]">Mode & Taruhan Pool</span>
+                      <span className="font-semibold text-[var(--text-secondary)]">Mode &amp; Taruhan Pool</span>
                       <span className="flex items-center gap-1 font-mono-num font-bold text-amber-400">
                         <Coins className="h-3.5 w-3.5" />
                         Saldo: {user.points.toLocaleString('id-ID')} Poin
@@ -695,14 +965,22 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                         [
                           { id: '8ball', label: '8 Ball (2P)' },
                           { id: '9ball', label: '9 Ball (2P)' },
-                          { id: 'tournament', label: 'Turnamen (4P)' },
+                          { id: 'tournament', label: 'Turnamen' },
                         ] as const
                       ).map((m) => (
                         <button
                           key={m.id}
                           type="button"
                           disabled={!isHost}
-                          onClick={() => onConfigPool(m.id, room.betAmount ?? 0)}
+                          onClick={() =>
+                            onConfigPool(
+                              m.id,
+                              room.betAmount ?? 0,
+                              m.id === 'tournament'
+                                ? Math.max(3, Math.min(16, room.maxPlayers >= 3 ? room.maxPlayers : 4))
+                                : 2
+                            )
+                          }
                           className={`ios-tap min-h-[36px] rounded-[9px] px-2 text-[11px] font-semibold transition-all ${
                             (room.poolMode || '8ball') === m.id
                               ? 'bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm'
@@ -714,13 +992,69 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                       ))}
                     </div>
 
+                    {room.poolMode === 'tournament' && (
+                      <div className="space-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="flex items-center gap-1 font-semibold text-[var(--text-secondary)]">
+                            <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                            Peserta Turnamen (3–16)
+                          </span>
+                          <span className="font-mono-num font-bold text-[var(--accent)]">
+                            {room.maxPlayers} Pemain
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {[4, 6, 8, 12, 16].map((cnt) => {
+                            const humanCount = room.players.filter((p) => !p.isBot).length;
+                            return (
+                              <button
+                                key={cnt}
+                                type="button"
+                                disabled={!isHost || cnt < humanCount}
+                                onClick={() => onConfigPool('tournament', room.betAmount ?? 0, cnt)}
+                                className={`min-h-[32px] flex-1 rounded-lg text-[11px] font-bold font-mono-num transition-colors ${
+                                  room.maxPlayers === cnt
+                                    ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                                    : 'border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                                } disabled:opacity-40`}
+                              >
+                                {cnt}P
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            disabled={!isHost || room.maxPlayers <= Math.max(3, room.players.filter((p) => !p.isBot).length)}
+                            onClick={() =>
+                              onConfigPool('tournament', room.betAmount ?? 0, Math.max(3, room.maxPlayers - 1))
+                            }
+                            aria-label="Kurangi pemain"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isHost || room.maxPlayers >= 16}
+                            onClick={() =>
+                              onConfigPool('tournament', room.betAmount ?? 0, Math.min(16, room.maxPlayers + 1))
+                            }
+                            aria-label="Tambah pemain"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap gap-1.5">
                       {POOL_BET_OPTIONS.map((bet) => (
                         <button
                           key={bet}
                           type="button"
                           disabled={!isHost || (bet > 0 && user.points < bet)}
-                          onClick={() => onConfigPool(room.poolMode || '8ball', bet)}
+                          onClick={() => onConfigPool(room.poolMode || '8ball', bet, room.maxPlayers)}
                           className={`ios-tap min-h-[34px] rounded-[10px] px-2.5 text-[11px] font-bold font-mono-num transition-colors ${
                             (room.betAmount ?? 0) === bet
                               ? 'bg-amber-500 text-black'
@@ -731,6 +1065,99 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {room.gameType === 'chess' && (
+                  <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text-secondary)]">Mode Catur &amp; Turnamen</span>
+                      <span className="font-mono-num text-[11px] font-bold text-[var(--accent)]">
+                        {room.chessMode === 'tournament' ? `Turnamen ${room.maxPlayers}P` : 'Duel 1v1 (2P)'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1 rounded-[12px] bg-[var(--bg-surface)] p-1">
+                      {(
+                        [
+                          { id: '1v1', label: 'Duel 1v1 (2P)' },
+                          { id: 'tournament', label: 'Turnamen Custom' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={!isHost}
+                          onClick={() =>
+                            onConfigChess(
+                              m.id,
+                              m.id === 'tournament'
+                                ? Math.max(3, Math.min(16, room.maxPlayers >= 3 ? room.maxPlayers : 4))
+                                : 2
+                            )
+                          }
+                          className={`ios-tap min-h-[36px] rounded-[9px] px-2 text-[11px] font-semibold transition-all ${
+                            (room.chessMode || '1v1') === m.id
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm'
+                              : 'text-[var(--text-secondary)]'
+                          } disabled:opacity-75`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {room.chessMode === 'tournament' && (
+                      <div className="space-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="flex items-center gap-1 font-semibold text-[var(--text-secondary)]">
+                            <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                            Peserta Turnamen (3–16)
+                          </span>
+                          <span className="font-mono-num font-bold text-[var(--accent)]">
+                            {room.maxPlayers} Pemain
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {[4, 6, 8, 12, 16].map((cnt) => {
+                            const humanCount = room.players.filter((p) => !p.isBot).length;
+                            return (
+                              <button
+                                key={cnt}
+                                type="button"
+                                disabled={!isHost || cnt < humanCount}
+                                onClick={() => onConfigChess('tournament', cnt)}
+                                className={`min-h-[32px] flex-1 rounded-lg text-[11px] font-bold font-mono-num transition-colors ${
+                                  room.maxPlayers === cnt
+                                    ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                                    : 'border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                                } disabled:opacity-40`}
+                              >
+                                {cnt}P
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            disabled={!isHost || room.maxPlayers <= Math.max(3, room.players.filter((p) => !p.isBot).length)}
+                            onClick={() => onConfigChess('tournament', Math.max(3, room.maxPlayers - 1))}
+                            aria-label="Kurangi pemain"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isHost || room.maxPlayers >= 16}
+                            onClick={() => onConfigChess('tournament', Math.min(16, room.maxPlayers + 1))}
+                            aria-label="Tambah pemain"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -769,6 +1196,43 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                   </div>
                 )}
 
+                {(room.gameType === 'ludo' ||
+                  room.gameType === 'snakes' ||
+                  room.gameType === 'sambungkata' ||
+                  room.gameType === 'tebakkata' ||
+                  room.gameType === 'tts') && (
+                  <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text-secondary)]">
+                        Jumlah Pemain Meja
+                      </span>
+                      <span className="font-mono-num text-[11px] font-bold text-[var(--accent)]">
+                        {room.maxPlayers} Pemain
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {[2, 3, 4].map((slotCount) => {
+                        const humanCount = room.players.filter((p) => !p.isBot).length;
+                        return (
+                          <button
+                            key={slotCount}
+                            type="button"
+                            disabled={!isHost || slotCount < humanCount}
+                            onClick={() => onConfigSlots(slotCount, undefined)}
+                            className={`ios-tap min-h-[38px] rounded-[10px] px-2.5 text-xs font-bold font-mono-num transition-colors ${
+                              room.maxPlayers === slotCount
+                                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                                : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                            } disabled:opacity-45`}
+                          >
+                            {slotCount} Orang
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {(room.gameType === 'gaple' || room.gameType === 'qiuqiu' || room.gameType === 'cangkul') && (
                   <div className="rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-left space-y-3">
                     <div className="flex items-center justify-between text-xs">
@@ -786,21 +1250,24 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                         : room.gameType === 'qiuqiu'
                           ? [2, 4, 6]
                           : [2, 4, 6, 8]
-                      ).map((slotCount) => (
-                        <button
-                          key={slotCount}
-                          type="button"
-                          disabled={!isHost || slotCount < room.players.length}
-                          onClick={() => onConfigSlots(slotCount, undefined)}
-                          className={`ios-tap min-h-[38px] flex-1 min-w-[68px] rounded-[10px] px-2.5 text-xs font-bold font-mono-num transition-colors ${
-                            room.maxPlayers === slotCount
-                              ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
-                              : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
-                          } disabled:opacity-45`}
-                        >
-                          {slotCount} Slot
-                        </button>
-                      ))}
+                      ).map((slotCount) => {
+                        const humanCount = room.players.filter((p) => !p.isBot).length;
+                        return (
+                          <button
+                            key={slotCount}
+                            type="button"
+                            disabled={!isHost || slotCount < humanCount}
+                            onClick={() => onConfigSlots(slotCount, undefined)}
+                            className={`ios-tap min-h-[38px] flex-1 min-w-[68px] rounded-[10px] px-2.5 text-xs font-bold font-mono-num transition-colors ${
+                              room.maxPlayers === slotCount
+                                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                                : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                            } disabled:opacity-45`}
+                          >
+                            {slotCount} Slot
+                          </button>
+                        );
+                      })}
                     </div>
                     <div className="space-y-1.5 pt-1 border-t border-[var(--border-hairline)]">
                       <div className="flex items-center justify-between text-[11px]">
@@ -842,7 +1309,14 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                       >
                         <span className="text-xs text-[var(--text-secondary)] font-mono-num shrink-0">
                           Kursi {idx + 1}
-                          {room.gameType === 'chess' && ` · ${idx === 0 ? 'Tim Putih' : 'Tim Hitam'}`}
+                          {room.gameType === 'chess' &&
+                            ` · ${
+                              room.chessMode === 'tournament'
+                                ? 'Peserta'
+                                : idx === 0
+                                  ? 'Tim Putih'
+                                  : 'Tim Hitam'
+                            }`}
                         </span>
                         {p ? (
                           <div className="flex items-center gap-2.5 min-w-0">
@@ -898,7 +1372,13 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                     )}
                     <button
                       type="button"
-                      disabled={room.players.length < (room.gameType === 'pool' && room.poolMode === 'tournament' ? 4 : 2)}
+                      disabled={
+                        room.players.length <
+                        ((room.gameType === 'pool' && room.poolMode === 'tournament') ||
+                        (room.gameType === 'chess' && room.chessMode === 'tournament')
+                          ? 3
+                          : 2)
+                      }
                       onClick={onStartGame}
                       className="ios-tap flex min-h-[44px] items-center gap-2 rounded-[14px] bg-[var(--accent)] px-6 text-sm font-bold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors"
                     >
@@ -915,95 +1395,127 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
             </div>
           ) : (
             <>
-              {room.gameType === 'pool' && room.poolState && (
-                <Pool3DGame
-                  poolState={room.poolState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  graphicsQuality={graphicsQuality}
-                  easyMode={easyMode}
-                  cueId={user.equipped_cue}
-                  tableId={user.equipped_table}
-                  decalId={user.equipped_decal}
-                  hintSignal={hintSignal}
-                  onOpenShop={() => setShopOpen(true)}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'chess' && room.chessState && (
-                <Chess3DGame
-                  chessState={room.chessState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  graphicsQuality={graphicsQuality}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'ludo' && room.ludoState && (
-                <Ludo3DGame
-                  ludoState={room.ludoState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  graphicsQuality={graphicsQuality}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'monopoly' && room.monopolyState && (
-                <Monopoly3DGame
-                  monopolyState={room.monopolyState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  graphicsQuality={graphicsQuality}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'snakes' && room.snakesState && (
-                <SnakesLadders3DGame
-                  snakesState={room.snakesState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  graphicsQuality={graphicsQuality}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'gaple' && room.gapleState && (
-                <GapleGame
-                  gapleState={room.gapleState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'qiuqiu' && room.qiuqiuState && (
-                <QiuQiuGame
-                  qiuqiuState={room.qiuqiuState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
-              {room.gameType === 'cangkul' && room.cangkulState && (
-                <CangkulGame
-                  cangkulState={room.cangkulState}
-                  mySeat={mySeat}
-                  players={room.players}
-                  easyMode={easyMode}
-                  hintSignal={hintSignal}
-                  onAction={onGameAction}
-                />
-              )}
+              <React.Fragment key={`${room.id}-${refreshKey}`}>
+                {room.gameType === 'pool' && room.poolState && (
+                  <Pool3DGame
+                    poolState={room.poolState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    graphicsQuality={graphicsQuality}
+                    easyMode={easyMode}
+                    cueId={user.equipped_cue}
+                    tableId={user.equipped_table}
+                    decalId={user.equipped_decal}
+                    hintSignal={hintSignal}
+                    onOpenShop={() => setShopOpen(true)}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'chess' && room.chessState && (
+                  <Chess3DGame
+                    chessState={room.chessState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    graphicsQuality={graphicsQuality}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'ludo' && room.ludoState && (
+                  <Ludo3DGame
+                    ludoState={room.ludoState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    graphicsQuality={graphicsQuality}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'monopoly' && room.monopolyState && (
+                  <Monopoly3DGame
+                    monopolyState={room.monopolyState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    graphicsQuality={graphicsQuality}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'snakes' && room.snakesState && (
+                  <SnakesLadders3DGame
+                    snakesState={room.snakesState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    graphicsQuality={graphicsQuality}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'gaple' && room.gapleState && (
+                  <GapleGame
+                    gapleState={room.gapleState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'qiuqiu' && room.qiuqiuState && (
+                  <QiuQiuGame
+                    qiuqiuState={room.qiuqiuState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'cangkul' && room.cangkulState && (
+                  <CangkulGame
+                    cangkulState={room.cangkulState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'sambungkata' && room.sambungkataState && (
+                  <SambungKataGame
+                    sambungkataState={room.sambungkataState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'tebakkata' && room.tebakkataState && (
+                  <TebakKataGame
+                    tebakkataState={room.tebakkataState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+                {room.gameType === 'tts' && room.ttsState && (
+                  <TtsGame
+                    ttsState={room.ttsState}
+                    mySeat={mySeat}
+                    players={room.players}
+                    easyMode={easyMode}
+                    hintSignal={hintSignal}
+                    onAction={onGameAction}
+                  />
+                )}
+              </React.Fragment>
 
               {room.status === 'finished' && (
                 <div className="pointer-events-auto absolute inset-x-4 bottom-16 z-30 mx-auto max-w-md rounded-[26px] border border-white/15 bg-[#1c1c1e]/95 p-5 text-center shadow-2xl">
@@ -1020,6 +1532,9 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                       room.gapleState?.statusMessage ||
                       room.qiuqiuState?.statusMessage ||
                       room.cangkulState?.statusMessage ||
+                      room.sambungkataState?.statusMessage ||
+                      room.tebakkataState?.statusMessage ||
+                      room.ttsState?.statusMessage ||
                       'Permainan telah selesai.'}
                   </div>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -1035,10 +1550,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => {
-                        stopCalmMusic();
-                        onLeaveRoom();
-                      }}
+                      onClick={onLeaveRoom}
                       className="ios-tap flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-[14px] border border-[#ff453a]/40 bg-[#ff453a]/20 px-5 text-xs font-bold text-[#ff6961] hover:bg-[#ff453a]/30 transition-colors"
                     >
                       <LogOut className="h-4 w-4" />
@@ -1051,64 +1563,6 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
           )}
         </div>
       </div>
-
-      {/* Bar Ketik Chat & Emote di Bawah Layar (Terpisah dari Papan Game — Tidak Menutupi Permainan) */}
-      {chatComposerOpen && (
-        <div className="z-30 shrink-0 border-t border-white/10 bg-[#141722] px-2.5 py-1.5 text-white">
-          {showLiveChatFeed && visibleFeedMessages.length > 0 && (
-            <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] max-h-12 overflow-y-auto">
-              {visibleFeedMessages.slice(-3).map((m) => (
-                <div key={m.id} className="flex items-center gap-1 min-w-0">
-                  <span className="font-bold shrink-0" style={{ color: m.senderColor || '#fbbf24' }}>
-                    {m.senderName}:
-                  </span>
-                  <span className={m.isEmote ? 'text-amber-300 font-semibold' : 'text-white/90 truncate max-w-[180px]'}>
-                    {m.text}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-            {GAME_EMOTES.map((em) => (
-              <button
-                key={em.emoji}
-                type="button"
-                title={em.label}
-                onClick={() => onSendEmote(em.emoji, em.label)}
-                className="shrink-0 rounded-lg border border-white/10 bg-[#1e2334] px-2 py-1 text-xs hover:border-amber-400"
-              >
-                {em.emoji}
-              </button>
-            ))}
-          </div>
-          <form onSubmit={handleChatSubmit} className="flex items-center gap-1.5">
-            <input
-              type="text"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              maxLength={220}
-              placeholder="Ketik pesan chat tanpa menutup papan..."
-              className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#0f131f] px-3 py-2 text-xs text-white outline-none focus:border-amber-400"
-            />
-            <button
-              type="submit"
-              className="flex min-h-[38px] min-w-[40px] items-center justify-center rounded-lg bg-amber-500 text-black font-bold"
-              title="Kirim"
-            >
-              <Send className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setChatComposerOpen(false)}
-              className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-white/15 text-white/75 hover:text-white"
-              title="Tutup chat"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </form>
-        </div>
-      )}
 
       {/* Modal Cara Main & Tutorial Pertama Kali */}
       <HowToPlayModal

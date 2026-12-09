@@ -4,12 +4,16 @@ import http from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   ChatMessage,
+  ChessMode,
   ChessState,
   EmoteEvent,
   GameType,
   LudoState,
   MONOPOLY_TILES,
   MonopolyState,
+  MusicRequestItem,
+  MusicSyncState,
+  MusicTrackItem,
   PAWN_COLOR_OPTIONS,
   POOL_BET_OPTIONS,
   PoolBallState,
@@ -19,7 +23,9 @@ import {
   RoomPlayer,
   RoomSnapshot,
   RoomSummary,
+  SambungKataState,
   SnakesState,
+  TournamentMatch,
 } from '../shared/gameTypes.ts';
 import { parseCookieValue } from './authRoutes.ts';
 import {
@@ -39,13 +45,29 @@ import {
   sanitizeGapleState,
   sanitizeQiuQiuState,
 } from './cardDominoEngine.ts';
-import { adjustUserPoints, getPublicUserById, getUserByToken, PublicUser } from './db.ts';
+import { addUserPlayTime, adjustUserPoints, getPublicUserById, getUserByToken, listMusicTracks, PublicUser } from './db.ts';
+import {
+  applySambungKataAction,
+  applyTebakKataAction,
+  applyTtsAction,
+  createInitialSambungKata,
+  createInitialTebakKata,
+  createInitialTts,
+  InternalTebakKataState,
+  InternalTtsState,
+  pickSambungKataBotAction,
+  pickTebakKataBotAction,
+  pickTtsBotAction,
+  sanitizeTebakKataState,
+  sanitizeTtsState,
+} from './wordGameEngine.ts';
 
 interface ClientConn {
   ws: WebSocket;
   clientId: string;
   user: PublicUser;
   roomId: string | null;
+  playSessionStartMs?: number;
 }
 
 interface InternalRoom {
@@ -53,6 +75,7 @@ interface InternalRoom {
   name: string;
   gameType: GameType;
   poolMode: PoolMode;
+  chessMode: ChessMode;
   betAmount: number;
   hostId: string;
   maxPlayers: number;
@@ -68,6 +91,9 @@ interface InternalRoom {
   gapleState?: InternalGapleState;
   qiuqiuState?: InternalQiuQiuState;
   cangkulState?: InternalCangkulState;
+  sambungkataState?: SambungKataState;
+  tebakkataState?: InternalTebakKataState;
+  ttsState?: InternalTtsState;
   botTimer?: NodeJS.Timeout;
   tournamentTimer?: NodeJS.Timeout;
 }
@@ -134,6 +160,124 @@ function createRackBalls(variant: '8ball' | '9ball'): PoolBallState[] {
   return balls;
 }
 
+function getTournamentRoundName(activeCount: number): string {
+  if (activeCount <= 2) return 'Final';
+  if (activeCount <= 4) return 'Semifinal';
+  if (activeCount <= 8) return 'Perempat Final';
+  return `Babak ${activeCount} Besar`;
+}
+
+function buildRoundMatches(seats: number[]): TournamentMatch[] {
+  const matches: TournamentMatch[] = [];
+  let matchIndex = 0;
+  for (let i = 0; i < seats.length; i += 2) {
+    const seatA = seats[i];
+    const seatB = i + 1 < seats.length ? seats[i + 1] : null;
+    if (seatB === null) {
+      matches.push({
+        matchIndex,
+        seatA,
+        seatB: null,
+        winnerSeat: seatA,
+        status: 'finished',
+      });
+    } else {
+      matches.push({
+        matchIndex,
+        seatA,
+        seatB,
+        winnerSeat: null,
+        status: 'pending',
+      });
+    }
+    matchIndex++;
+  }
+  const firstPlayable = matches.find((m) => m.status === 'pending');
+  if (firstPlayable) firstPlayable.status = 'playing';
+  return matches;
+}
+
+function createTournamentBracket(seats: number[]): PoolTournamentBracket {
+  const sorted = [...seats].sort((a, b) => a - b);
+  const matches = buildRoundMatches(sorted);
+  const currentMatchIndex = Math.max(
+    0,
+    matches.findIndex((m) => m.status === 'playing')
+  );
+  return {
+    roundIndex: 1,
+    roundName: getTournamentRoundName(sorted.length),
+    totalPlayers: sorted.length,
+    matches,
+    currentMatchIndex,
+    eliminatedSeats: [],
+    championSeat: null,
+  };
+}
+
+function advanceTournamentBracket(
+  bracket: PoolTournamentBracket,
+  matchWinnerSeat: number
+): {
+  finished: boolean;
+  nextPair: [number, number] | null;
+  roundChanged: boolean;
+} {
+  const curMatch = bracket.matches[bracket.currentMatchIndex];
+  if (curMatch) {
+    curMatch.winnerSeat = matchWinnerSeat;
+    curMatch.status = 'finished';
+    if (curMatch.seatB !== null) {
+      const loser = curMatch.seatA === matchWinnerSeat ? curMatch.seatB : curMatch.seatA;
+      if (!bracket.eliminatedSeats.includes(loser)) {
+        bracket.eliminatedSeats.push(loser);
+      }
+    }
+  }
+
+  const nextInRound = bracket.matches.find((m) => m.status === 'pending');
+  if (nextInRound && nextInRound.seatB !== null) {
+    nextInRound.status = 'playing';
+    bracket.currentMatchIndex = nextInRound.matchIndex;
+    return {
+      finished: false,
+      nextPair: [nextInRound.seatA, nextInRound.seatB],
+      roundChanged: false,
+    };
+  }
+
+  const survivors = bracket.matches
+    .map((m) => m.winnerSeat)
+    .filter((s): s is number => s !== null);
+
+  if (survivors.length <= 1) {
+    bracket.championSeat = survivors[0] ?? matchWinnerSeat;
+    bracket.roundName = 'Selesai';
+    return {
+      finished: true,
+      nextPair: null,
+      roundChanged: true,
+    };
+  }
+
+  bracket.roundIndex += 1;
+  bracket.roundName = getTournamentRoundName(survivors.length);
+  bracket.matches = buildRoundMatches(survivors);
+  const firstIdx = bracket.matches.findIndex((m) => m.status === 'playing');
+  bracket.currentMatchIndex = Math.max(0, firstIdx);
+  const firstMatch = bracket.matches[bracket.currentMatchIndex];
+  if (!firstMatch || firstMatch.seatB === null) {
+    bracket.championSeat = firstMatch?.seatA ?? survivors[0];
+    bracket.roundName = 'Selesai';
+    return { finished: true, nextPair: null, roundChanged: true };
+  }
+  return {
+    finished: false,
+    nextPair: [firstMatch.seatA, firstMatch.seatB],
+    roundChanged: true,
+  };
+}
+
 function createInitialPoolState(
   players: RoomPlayer[],
   mode: PoolMode,
@@ -152,11 +296,7 @@ function createInitialPoolState(
   const firstSeat = activeSeats[0] ?? 0;
   const roundLabel =
     mode === 'tournament' && tournament
-      ? tournament.round === 'semifinal_1'
-        ? 'Semifinal 1'
-        : tournament.round === 'semifinal_2'
-          ? 'Semifinal 2'
-          : 'Final Turnamen'
+      ? `${tournament.roundName} (${tournament.currentMatchIndex + 1}/${tournament.matches.filter((m) => m.seatB !== null).length || 1})`
       : mode === '9ball'
         ? '9 Ball'
         : '8 Ball';
@@ -169,7 +309,7 @@ function createInitialPoolState(
     balls,
     activeSeats,
     currentSeat: firstSeat,
-    seatGroups: [null, null, null, null],
+    seatGroups: [],
     seatScores,
     ballInHand: false,
     shotCount: 0,
@@ -252,7 +392,7 @@ function simulatePoolShot(
   const frames: Array<Array<{ id: number; x: number; z: number; pocketed: boolean }>> = [];
 
   const dt = 1 / 120;
-  const maxSteps = 840;
+  const maxSteps = 1200;
 
   for (let step = 0; step < maxSteps; step++) {
     let anyMoving = false;
@@ -263,13 +403,13 @@ function simulatePoolShot(
       b.z += b.vz * dt;
 
       const spd = Math.hypot(b.vx, b.vz);
-      if (spd > 0.0012) {
+      if (spd > 0.003) {
         anyMoving = true;
-        // Kombinasi hambatan kain beludru + perlambatan gelinding alami agar bola berhenti halus tanpa tersentak
-        const viscous = Math.exp(-0.42 * dt);
-        const rollingDecel = (0.34 + 0.36 * Math.min(1, spd / 1.4)) * dt;
+        // Perlambatan kain wol beludru 2-fase agar bola menggelinding halus panjang tanpa jeda/tersentak
+        const viscous = Math.exp(-0.28 * dt);
+        const rollingDecel = (0.26 + 0.34 * Math.min(1, spd / 1.45)) * dt;
         const nextSpd = Math.max(0, spd * viscous - rollingDecel);
-        if (nextSpd <= 0.0012) {
+        if (nextSpd <= 0.003) {
           b.vx = 0;
           b.vz = 0;
         } else {
@@ -302,52 +442,54 @@ function simulatePoolShot(
 
       if (b.x < minX) {
         b.x = minX;
-        b.vx = Math.abs(b.vx) * 0.86;
+        b.vx = Math.abs(b.vx) * 0.87;
       } else if (b.x > maxX) {
         b.x = maxX;
-        b.vx = -Math.abs(b.vx) * 0.86;
+        b.vx = -Math.abs(b.vx) * 0.87;
       }
       if (b.z < minZ) {
         b.z = minZ;
-        b.vz = Math.abs(b.vz) * 0.86;
+        b.vz = Math.abs(b.vz) * 0.87;
       } else if (b.z > maxZ) {
         b.z = maxZ;
-        b.vz = -Math.abs(b.vz) * 0.86;
+        b.vz = -Math.abs(b.vz) * 0.87;
       }
     }
 
     const minDist = BALL_RADIUS * 2;
-    for (let i = 0; i < sim.length; i++) {
-      const a = sim[i];
-      if (a.pocketed) continue;
-      for (let j = i + 1; j < sim.length; j++) {
-        const b = sim[j];
-        if (b.pocketed) continue;
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const rawDist = Math.hypot(dx, dz);
-        if (rawDist < minDist) {
-          if (firstHitBallId === null && (a.id === 0 || b.id === 0)) {
-            firstHitBallId = a.id === 0 ? b.id : a.id;
-          }
-          const nx = rawDist > 0.0001 ? dx / rawDist : 1;
-          const nz = rawDist > 0.0001 ? dz / rawDist : 0;
-          const overlap = (minDist - rawDist) * 0.5;
-          a.x -= nx * overlap;
-          a.z -= nz * overlap;
-          b.x += nx * overlap;
-          b.z += nz * overlap;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < sim.length; i++) {
+        const a = sim[i];
+        if (a.pocketed) continue;
+        for (let j = i + 1; j < sim.length; j++) {
+          const b = sim[j];
+          if (b.pocketed) continue;
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          const rawDist = Math.hypot(dx, dz);
+          if (rawDist < minDist) {
+            if (firstHitBallId === null && (a.id === 0 || b.id === 0)) {
+              firstHitBallId = a.id === 0 ? b.id : a.id;
+            }
+            const nx = rawDist > 0.0001 ? dx / rawDist : 1;
+            const nz = rawDist > 0.0001 ? dz / rawDist : 0;
+            const overlap = (minDist - rawDist) * 0.5;
+            a.x -= nx * overlap;
+            a.z -= nz * overlap;
+            b.x += nx * overlap;
+            b.z += nz * overlap;
 
-          const rvx = a.vx - b.vx;
-          const rvz = a.vz - b.vz;
-          const velAlongNormal = rvx * nx + rvz * nz;
-          if (velAlongNormal > 0) {
-            const restitution = 0.94;
-            const impulse = velAlongNormal * restitution;
-            a.vx -= impulse * nx;
-            a.vz -= impulse * nz;
-            b.vx += impulse * nx;
-            b.vz += impulse * nz;
+            const rvx = a.vx - b.vx;
+            const rvz = a.vz - b.vz;
+            const velAlongNormal = rvx * nx + rvz * nz;
+            if (velAlongNormal > 0) {
+              const restitution = 0.95;
+              const impulse = velAlongNormal * restitution;
+              a.vx -= impulse * nx;
+              a.vz -= impulse * nz;
+              b.vx += impulse * nx;
+              b.vz += impulse * nz;
+            }
           }
         }
       }
@@ -370,12 +512,10 @@ function simulatePoolShot(
   const activeSeats = pool.activeSeats?.length >= 2 ? pool.activeSeats : [0, 1];
   const otherSeat = activeSeats.find((s) => s !== seatIndex) ?? activeSeats[0];
   const cueScratched = pocketedThisTurn.includes(0);
-  const nextSeatGroups: Array<null | 'solids' | 'stripes'> = [
-    pool.seatGroups[0] ?? null,
-    pool.seatGroups[1] ?? null,
-    pool.seatGroups[2] ?? null,
-    pool.seatGroups[3] ?? null,
-  ];
+  const nextSeatGroups: Array<null | 'solids' | 'stripes'> = [...(pool.seatGroups || [])];
+  while (nextSeatGroups.length <= Math.max(seatIndex, otherSeat, 3)) {
+    nextSeatGroups.push(null);
+  }
   const nextScores: Record<number, number> = { ...(pool.seatScores || {}) };
   let nextSeat = seatIndex;
   let ballInHand = false;
@@ -507,45 +647,65 @@ function simulatePoolShot(
 }
 
 // ============================================================================
-// CHESS HELPERS (Strictly 2 Players: Seat 0 = Putih, Seat 1 = Hitam)
+// CHESS HELPERS (1v1 or Custom Multi-Player Tournament)
 // ============================================================================
-function createInitialChess(chess: Chess, players: RoomPlayer[]): ChessState {
-  const activeSeats = players.map((p) => p.seatIndex).sort((a, b) => a - b).slice(0, 2);
+function createInitialChess(
+  chess: Chess,
+  players: RoomPlayer[],
+  mode: ChessMode = '1v1',
+  tournament?: PoolTournamentBracket,
+  matchSeats?: [number, number]
+): ChessState {
+  const sorted = players.map((p) => p.seatIndex).sort((a, b) => a - b);
+  const activeSeats = matchSeats ? [...matchSeats] : sorted.slice(0, 2);
+  const whiteSeat = activeSeats[0] ?? 0;
+  const roundPrefix =
+    mode === 'tournament' && tournament
+      ? `${tournament.roundName} (${tournament.currentMatchIndex + 1}/${tournament.matches.filter((m) => m.seatB !== null).length || 1}): `
+      : '';
   return {
+    mode,
+    tournament,
     fen: chess.fen(),
     turn: chess.turn(),
     activeSeats,
-    activeSeat: 0,
+    activeSeat: whiteSeat,
     lastMove: null,
     inCheck: chess.inCheck(),
     isCheckmate: chess.isCheckmate(),
     isDraw: chess.isDraw(),
     winnerSeat: null,
     moveHistory: [],
-    statusMessage: 'Giliran Tim Putih (Pemain 1) memulai langkah.',
+    statusMessage: `${roundPrefix}Giliran Tim Putih (Pemain ${whiteSeat + 1}) memulai langkah.`,
   };
 }
 
 function buildChessState(
   chess: Chess,
   activeSeats: number[],
-  lastMove: { from: string; to: string } | null
+  lastMove: { from: string; to: string } | null,
+  mode: ChessMode = '1v1',
+  tournament?: PoolTournamentBracket
 ): ChessState {
+  const whiteSeat = activeSeats[0] ?? 0;
+  const blackSeat = activeSeats[1] ?? 1;
   const nextTurn = chess.turn();
-  const nextActiveSeat = nextTurn === 'w' ? 0 : 1;
+  const nextActiveSeat = nextTurn === 'w' ? whiteSeat : blackSeat;
   let winnerSeat: number | null = null;
-  let statusMessage = `${nextTurn === 'w' ? 'Tim Putih' : 'Tim Hitam'} melangkah.`;
+  let statusMessage = `${nextTurn === 'w' ? `Putih (P${whiteSeat + 1})` : `Hitam (P${blackSeat + 1})`} melangkah.`;
 
   if (chess.isCheckmate()) {
-    winnerSeat = nextTurn === 'w' ? 1 : 0;
-    statusMessage = `Skakmat! ${winnerSeat === 0 ? 'Tim Putih' : 'Tim Hitam'} menang!`;
+    winnerSeat = nextTurn === 'w' ? blackSeat : whiteSeat;
+    statusMessage = `Skakmat! Pemain ${winnerSeat + 1} menang!`;
   } else if (chess.isDraw()) {
     statusMessage = 'Permainan berakhir Seri (Remis).';
   } else if (chess.inCheck()) {
-    statusMessage = `Skak! Giliran ${nextTurn === 'w' ? 'Tim Putih' : 'Tim Hitam'}.`;
+    statusMessage = `Skak! Giliran ${nextTurn === 'w' ? `Putih (P${whiteSeat + 1})` : `Hitam (P${blackSeat + 1})`}.`;
   }
 
   return {
+    mode,
+    tournament,
     fen: chess.fen(),
     turn: nextTurn,
     activeSeats,
@@ -703,6 +863,95 @@ export function setupMultiplayerServer(server: http.Server) {
   const rooms = new Map<string, InternalRoom>();
   const lobbyChatMessages: ChatMessage[] = [];
 
+  // Shared server-synced uploaded music DJ & vote-skip state (auto-shuffle + request queue)
+  let musicTracks: MusicTrackItem[] = listMusicTracks();
+  const recentShuffleIds: string[] = [];
+
+  function pickRandomTrackId(tracks: MusicTrackItem[], excludeId: string | null): string | null {
+    if (tracks.length === 0) return null;
+    if (tracks.length === 1) return tracks[0].id;
+    const recentLimit = Math.max(1, Math.min(tracks.length - 1, Math.floor(tracks.length / 2)));
+    const recentSet = new Set(recentShuffleIds.slice(-recentLimit));
+    if (excludeId) recentSet.add(excludeId);
+    let pool = tracks.filter((t) => !recentSet.has(t.id));
+    if (pool.length === 0) {
+      pool = tracks.filter((t) => t.id !== excludeId);
+    }
+    if (pool.length === 0) pool = tracks;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    recentShuffleIds.push(chosen.id);
+    if (recentShuffleIds.length > 30) recentShuffleIds.splice(0, recentShuffleIds.length - 30);
+    return chosen.id;
+  }
+
+  let currentTrackId: string | null = pickRandomTrackId(musicTracks, null);
+  let musicStartedAtMs = Date.now();
+  const musicRequestQueue: MusicRequestItem[] = [];
+  const musicSkipVotes = new Set<string>();
+
+  function getSkipThreshold(onlineCount: number): number {
+    return Math.min(20, Math.max(2, Math.ceil(Math.max(1, onlineCount) * 0.5)));
+  }
+
+  function getMusicSyncState(): MusicSyncState {
+    if (musicTracks.length === 0) {
+      currentTrackId = null;
+    } else if (!currentTrackId || !musicTracks.some((t) => t.id === currentTrackId)) {
+      currentTrackId = pickRandomTrackId(musicTracks, null);
+    }
+    for (const voterId of Array.from(musicSkipVotes)) {
+      if (!clients.has(voterId)) {
+        musicSkipVotes.delete(voterId);
+      }
+    }
+    const idx = currentTrackId ? musicTracks.findIndex((t) => t.id === currentTrackId) : 0;
+    const onlineCount = clients.size;
+    return {
+      tracks: musicTracks,
+      currentTrackId,
+      currentTrackIndex: Math.max(0, idx),
+      startedAtMs: musicStartedAtMs,
+      requestQueue: [...musicRequestQueue],
+      skipVotes: Array.from(musicSkipVotes),
+      skipThreshold: getSkipThreshold(onlineCount),
+      onlineCount,
+    };
+  }
+
+  function broadcastMusicState() {
+    broadcastAll({ type: 'music:state', musicState: getMusicSyncState() });
+  }
+
+  function advanceMusicTrack(preferredTrackId?: string) {
+    musicSkipVotes.clear();
+    if (musicTracks.length === 0) {
+      currentTrackId = null;
+      musicStartedAtMs = Date.now();
+      broadcastMusicState();
+      return;
+    }
+    if (preferredTrackId && musicTracks.some((t) => t.id === preferredTrackId)) {
+      currentTrackId = preferredTrackId;
+      recentShuffleIds.push(preferredTrackId);
+      musicStartedAtMs = Date.now();
+      broadcastMusicState();
+      return;
+    }
+    while (musicRequestQueue.length > 0) {
+      const nextReq = musicRequestQueue.shift()!;
+      if (musicTracks.some((t) => t.id === nextReq.trackId)) {
+        currentTrackId = nextReq.trackId;
+        recentShuffleIds.push(nextReq.trackId);
+        musicStartedAtMs = Date.now();
+        broadcastMusicState();
+        return;
+      }
+    }
+    currentTrackId = pickRandomTrackId(musicTracks, currentTrackId);
+    musicStartedAtMs = Date.now();
+    broadcastMusicState();
+  }
+
   function send(ws: WebSocket, payload: unknown) {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
@@ -728,12 +977,80 @@ export function setupMultiplayerServer(server: http.Server) {
     }
   }
 
+  function flushClientPlayTime(conn: ClientConn, broadcastLeaderboard = false): boolean {
+    if (!conn.playSessionStartMs) return false;
+    const room = conn.roomId ? rooms.get(conn.roomId) : undefined;
+    const now = Date.now();
+    if (!room || room.status !== 'playing') {
+      conn.playSessionStartMs = undefined;
+      return false;
+    }
+    const elapsedSec = Math.floor((now - conn.playSessionStartMs) / 1000);
+    if (elapsedSec <= 0) return false;
+    addUserPlayTime(conn.user.id, elapsedSec);
+    conn.playSessionStartMs = now;
+    if (broadcastLeaderboard) {
+      broadcastAll({ type: 'leaderboard:updated' });
+    }
+    return true;
+  }
+
+  function startRoomPlayTimers(room: InternalRoom) {
+    const now = Date.now();
+    for (const c of clients.values()) {
+      if (c.roomId === room.id) {
+        c.playSessionStartMs = now;
+      }
+    }
+  }
+
+  function flushRoomPlayTime(room: InternalRoom, broadcastLeaderboard = true) {
+    let updated = false;
+    for (const c of clients.values()) {
+      if (c.roomId === room.id && c.playSessionStartMs) {
+        const elapsedSec = Math.floor((Date.now() - c.playSessionStartMs) / 1000);
+        if (elapsedSec > 0) {
+          addUserPlayTime(c.user.id, elapsedSec);
+          updated = true;
+        }
+        c.playSessionStartMs = undefined;
+      }
+    }
+    if (updated && broadcastLeaderboard) {
+      broadcastAll({ type: 'leaderboard:updated' });
+    }
+  }
+
+  const playTimeFlushTimer = setInterval(() => {
+    let anyUpdated = false;
+    for (const c of clients.values()) {
+      if (c.roomId && c.playSessionStartMs) {
+        const r = rooms.get(c.roomId);
+        if (r && r.status === 'playing') {
+          if (flushClientPlayTime(c, false)) {
+            anyUpdated = true;
+          }
+        } else {
+          c.playSessionStartMs = undefined;
+        }
+      }
+    }
+    if (anyUpdated) {
+      broadcastAll({ type: 'leaderboard:updated' });
+    }
+  }, 15000);
+
+  wss.on('close', () => {
+    clearInterval(playTimeFlushTimer);
+  });
+
   function getRoomSummaries(): RoomSummary[] {
     return Array.from(rooms.values()).map((r) => ({
       id: r.id,
       name: r.name,
       gameType: r.gameType,
       poolMode: r.gameType === 'pool' ? r.poolMode : undefined,
+      chessMode: r.gameType === 'chess' ? r.chessMode : undefined,
       betAmount:
         r.gameType === 'pool' || r.gameType === 'gaple' || r.gameType === 'qiuqiu' || r.gameType === 'cangkul'
           ? r.betAmount
@@ -758,6 +1075,7 @@ export function setupMultiplayerServer(server: http.Server) {
       name: room.name,
       gameType: room.gameType,
       poolMode: room.gameType === 'pool' ? room.poolMode : undefined,
+      chessMode: room.gameType === 'chess' ? room.chessMode : undefined,
       betAmount:
         room.gameType === 'pool' ||
         room.gameType === 'gaple' ||
@@ -778,6 +1096,9 @@ export function setupMultiplayerServer(server: http.Server) {
       gapleState: room.gapleState ? sanitizeGapleState(room.gapleState, viewerSeat) : undefined,
       qiuqiuState: room.qiuqiuState ? sanitizeQiuQiuState(room.qiuqiuState, viewerSeat) : undefined,
       cangkulState: room.cangkulState ? sanitizeCangkulState(room.cangkulState, viewerSeat) : undefined,
+      sambungkataState: room.sambungkataState,
+      tebakkataState: room.tebakkataState ? sanitizeTebakKataState(room.tebakkataState) : undefined,
+      ttsState: room.ttsState ? sanitizeTtsState(room.ttsState) : undefined,
     };
   }
 
@@ -801,11 +1122,11 @@ export function setupMultiplayerServer(server: http.Server) {
     if (pool.mode === 'tournament' && pool.tournament) {
       const t = pool.tournament;
       const winSeat = pool.winnerSeat;
+      const stepRes = advanceTournamentBracket(t, winSeat);
 
-      if (t.round === 'semifinal_1') {
-        t.sf1Winner = winSeat;
-        t.round = 'semifinal_2';
-        pool.statusMessage = `Pemain ${winSeat + 1} lolos ke Final! Lanjut Semifinal 2...`;
+      if (!stepRes.finished && stepRes.nextPair) {
+        const nextPair = stepRes.nextPair;
+        pool.statusMessage = `Pemain ${winSeat + 1} lolos! Menyiapkan ${t.roundName} berikutnya...`;
         broadcastRoom(room);
 
         room.tournamentTimer = setTimeout(() => {
@@ -816,7 +1137,7 @@ export function setupMultiplayerServer(server: http.Server) {
             pool.betAmount,
             pool.potAmount,
             t,
-            t.sf2
+            nextPair
           );
           broadcastRoom(room);
           scheduleBotTurn(room, 1100);
@@ -824,50 +1145,26 @@ export function setupMultiplayerServer(server: http.Server) {
         return;
       }
 
-      if (t.round === 'semifinal_2') {
-        t.sf2Winner = winSeat;
-        t.round = 'final';
-        t.finalPair = [t.sf1Winner ?? 0, winSeat];
-        pool.statusMessage = `Pemain ${winSeat + 1} melaju ke Final! Menyiapkan meja Final...`;
-        broadcastRoom(room);
-
-        room.tournamentTimer = setTimeout(() => {
-          if (!rooms.has(room.id) || room.status !== 'playing' || !room.poolState || !t.finalPair) return;
-          room.poolState = createInitialPoolState(
-            room.players,
-            'tournament',
-            pool.betAmount,
-            pool.potAmount,
-            t,
-            t.finalPair
-          );
-          broadcastRoom(room);
-          scheduleBotTurn(room, 1100);
-        }, lastShotAnimMs + 1100);
-        return;
-      }
-
-      if (t.round === 'final') {
-        t.round = 'finished';
-        t.championSeat = winSeat;
-        room.status = 'finished';
-        if (pool.potAmount > 0) {
-          const champ = room.players.find((p) => p.seatIndex === winSeat);
-          if (champ && !champ.isBot) {
-            adjustUserPoints(champ.id, pool.potAmount);
-            syncPointsForRoom(room);
-          }
-          pool.statusMessage = `JUARA TURNAMEN: Pemain ${winSeat + 1} memenangkan ${pool.potAmount.toLocaleString('id-ID')} Poin!`;
-        } else {
-          pool.statusMessage = `JUARA TURNAMEN: Pemain ${winSeat + 1} memenangi Final!`;
+      const champSeat = t.championSeat ?? winSeat;
+      room.status = 'finished';
+      flushRoomPlayTime(room, true);
+      if (pool.potAmount > 0) {
+        const champ = room.players.find((p) => p.seatIndex === champSeat);
+        if (champ && !champ.isBot) {
+          adjustUserPoints(champ.id, pool.potAmount);
+          syncPointsForRoom(room);
         }
-        broadcastRoom(room);
-        return;
+        pool.statusMessage = `JUARA TURNAMEN: Pemain ${champSeat + 1} memenangkan ${pool.potAmount.toLocaleString('id-ID')} Poin!`;
+      } else {
+        pool.statusMessage = `JUARA TURNAMEN: Pemain ${champSeat + 1} memenangi Final!`;
       }
+      broadcastRoom(room);
+      return;
     }
 
     // Standard 8-Ball or 9-Ball match end
     room.status = 'finished';
+    flushRoomPlayTime(room, true);
     if (pool.potAmount > 0) {
       const winner = room.players.find((p) => p.seatIndex === pool.winnerSeat);
       if (winner && !winner.isBot) {
@@ -879,8 +1176,55 @@ export function setupMultiplayerServer(server: http.Server) {
     broadcastRoom(room);
   }
 
+  function handleChessMatchFinished(room: InternalRoom) {
+    const cs = room.chessState;
+    if (!cs || (!cs.isCheckmate && !cs.isDraw)) return;
+
+    if (cs.mode === 'tournament' && cs.tournament) {
+      const t = cs.tournament;
+      const winSeat = cs.winnerSeat ?? cs.activeSeats[0] ?? 0;
+      const stepRes = advanceTournamentBracket(t, winSeat);
+
+      if (!stepRes.finished && stepRes.nextPair) {
+        const nextPair = stepRes.nextPair;
+        cs.statusMessage = cs.isDraw
+          ? `Seri! Pemain ${winSeat + 1} maju ke ${t.roundName} berikutnya...`
+          : `Pemain ${winSeat + 1} lolos! Menyiapkan ${t.roundName} berikutnya...`;
+        broadcastRoom(room);
+
+        room.tournamentTimer = setTimeout(() => {
+          if (!rooms.has(room.id) || room.status !== 'playing') return;
+          room.chess = new Chess();
+          room.chessState = createInitialChess(
+            room.chess,
+            room.players,
+            'tournament',
+            t,
+            nextPair
+          );
+          broadcastRoom(room);
+          scheduleBotTurn(room, 1100);
+        }, 1450);
+        return;
+      }
+
+      const champSeat = t.championSeat ?? winSeat;
+      cs.winnerSeat = champSeat;
+      cs.statusMessage = `JUARA TURNAMEN CATUR: Pemain ${champSeat + 1} memenangi Final!`;
+      room.status = 'finished';
+      flushRoomPlayTime(room, true);
+      broadcastRoom(room);
+      return;
+    }
+
+    room.status = 'finished';
+    flushRoomPlayTime(room, true);
+    broadcastRoom(room);
+  }
+
   function handleTableMatchFinished(room: InternalRoom, winnerSeat: number) {
     room.status = 'finished';
+    flushRoomPlayTime(room, true);
     const pot = room.betAmount * room.players.length;
     if (pot > 0) {
       const winner = room.players.find((p) => p.seatIndex === winnerSeat);
@@ -927,7 +1271,19 @@ export function setupMultiplayerServer(server: http.Server) {
                       ? room.cangkulState?.winnerSeat !== null
                         ? undefined
                         : room.cangkulState?.currentSeat
-                      : undefined;
+                      : room.gameType === 'sambungkata'
+                        ? room.sambungkataState?.winnerSeat !== null
+                          ? undefined
+                          : room.sambungkataState?.currentSeat
+                        : room.gameType === 'tebakkata'
+                          ? room.tebakkataState?.winnerSeat !== null
+                            ? undefined
+                            : room.tebakkataState?.currentSeat
+                          : room.gameType === 'tts'
+                            ? room.ttsState?.winnerSeat !== null
+                              ? undefined
+                              : room.ttsState?.currentSeat
+                            : undefined;
 
     if (currentSeat === undefined) return;
     const activePlayer = room.players.find((p) => p.seatIndex === currentSeat);
@@ -955,6 +1311,8 @@ export function setupMultiplayerServer(server: http.Server) {
         delayMs = 1250;
       } else if (room.gameType === 'cangkul') {
         delayMs = 1100;
+      } else if (room.gameType === 'sambungkata' || room.gameType === 'tebakkata' || room.gameType === 'tts') {
+        delayMs = 1150;
       } else {
         delayMs = 1250;
       }
@@ -969,13 +1327,16 @@ export function setupMultiplayerServer(server: http.Server) {
           room.chessState = buildChessState(
             room.chess,
             room.chessState.activeSeats,
-            { from: move.from, to: move.to }
+            { from: move.from, to: move.to },
+            room.chessState.mode || '1v1',
+            room.chessState.tournament
           );
           if (room.chessState.isCheckmate || room.chessState.isDraw) {
-            room.status = 'finished';
+            handleChessMatchFinished(room);
+          } else {
+            broadcastRoom(room);
+            scheduleBotTurn(room);
           }
-          broadcastRoom(room);
-          scheduleBotTurn(room);
         }
       } else if (room.gameType === 'pool' && room.poolState && room.poolState.winnerSeat === null) {
         const cueSpot = room.poolState.ballInHand
@@ -1075,6 +1436,44 @@ export function setupMultiplayerServer(server: http.Server) {
           broadcastRoom(room);
           scheduleBotTurn(room, botAct.type === 'draw' ? 880 : undefined);
         }
+      } else if (
+        room.gameType === 'sambungkata' &&
+        room.sambungkataState &&
+        room.sambungkataState.winnerSeat === null
+      ) {
+        const botAct = pickSambungKataBotAction(room.sambungkataState);
+        if (applySambungKataAction(room.sambungkataState, activePlayer.seatIndex, botAct)) {
+          if (room.sambungkataState.winnerSeat !== null) {
+            room.status = 'finished';
+            flushRoomPlayTime(room, true);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room);
+        }
+      } else if (
+        room.gameType === 'tebakkata' &&
+        room.tebakkataState &&
+        room.tebakkataState.winnerSeat === null
+      ) {
+        const botAct = pickTebakKataBotAction(room.tebakkataState);
+        if (applyTebakKataAction(room.tebakkataState, activePlayer.seatIndex, botAct)) {
+          if (room.tebakkataState.winnerSeat !== null) {
+            room.status = 'finished';
+            flushRoomPlayTime(room, true);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room);
+        }
+      } else if (room.gameType === 'tts' && room.ttsState && room.ttsState.winnerSeat === null) {
+        const botAct = pickTtsBotAction(room.ttsState);
+        if (applyTtsAction(room.ttsState, activePlayer.seatIndex, botAct)) {
+          if (room.ttsState.winnerSeat !== null) {
+            room.status = 'finished';
+            flushRoomPlayTime(room, true);
+          }
+          broadcastRoom(room);
+          scheduleBotTurn(room);
+        }
       }
     }, delayMs);
   }
@@ -1156,6 +1555,7 @@ export function setupMultiplayerServer(server: http.Server) {
         ludo.winnerSeat = seat;
         ludo.statusMessage = `Pemain ${seat + 1} memasukkan semua bidak! Menang!`;
         room.status = 'finished';
+        flushRoomPlayTime(room, true);
       } else if (roll === 6 || captured || token.step === 56) {
         ludo.statusMessage = captured
           ? `Bidak lawan tertangkap! Pemain ${seat + 1} dapat lemparan bonus.`
@@ -1273,6 +1673,7 @@ export function setupMultiplayerServer(server: http.Server) {
           m.winnerSeat = alive[0].seat;
           m.statusMessage = `Pemain ${alive[0].seat + 1} memenangkan Monopoly!`;
           room.status = 'finished';
+          flushRoomPlayTime(room, true);
         }
       }
 
@@ -1356,6 +1757,7 @@ export function setupMultiplayerServer(server: http.Server) {
       s.lastEvent = 'win';
       s.statusMessage = `Pemain ${seat + 1} mencapai Petak 100 dan Menang!`;
       room.status = 'finished';
+      flushRoomPlayTime(room, true);
     } else if (roll === 6 && s.consecutiveSixes < 2) {
       s.consecutiveSixes += 1;
       s.lastEvent = eventKind === 'move' ? 'bonus6' : eventKind;
@@ -1377,12 +1779,12 @@ export function setupMultiplayerServer(server: http.Server) {
     if (room.tournamentTimer) clearTimeout(room.tournamentTimer);
 
     if (room.gameType === 'pool') {
-      const requiredPlayers = room.poolMode === 'tournament' ? 4 : 2;
+      const requiredPlayers = room.poolMode === 'tournament' ? Math.max(3, room.maxPlayers) : 2;
       if (room.players.length < requiredPlayers) {
         sendErrorToHost(
           room,
           room.poolMode === 'tournament'
-            ? 'Turnamen butuh 4 pemain (tambahkan Bot atau tunggu pemain lain).'
+            ? `Turnamen butuh ${requiredPlayers} pemain (tambahkan Bot, tunggu pemain, atau atur jumlah pemain).`
             : 'Butuh 2 pemain (atau tambah Bot) untuk mulai.'
         );
         return false;
@@ -1409,26 +1811,20 @@ export function setupMultiplayerServer(server: http.Server) {
       const potAmount = room.betAmount * room.players.length;
       const seats = room.players.map((p) => p.seatIndex).sort((a, b) => a - b);
       const tournamentBracket: PoolTournamentBracket | undefined =
-        room.poolMode === 'tournament'
-          ? {
-              round: 'semifinal_1',
-              sf1: [seats[0] ?? 0, seats[1] ?? 1],
-              sf2: [seats[2] ?? 2, seats[3] ?? 3],
-              sf1Winner: null,
-              sf2Winner: null,
-              finalPair: null,
-              championSeat: null,
-            }
-          : undefined;
+        room.poolMode === 'tournament' ? createTournamentBracket(seats) : undefined;
+      const firstMatch = tournamentBracket?.matches[tournamentBracket.currentMatchIndex];
+      const firstPair: [number, number] | undefined =
+        firstMatch && firstMatch.seatB !== null ? [firstMatch.seatA, firstMatch.seatB] : undefined;
 
       room.status = 'playing';
+      startRoomPlayTimers(room);
       room.poolState = createInitialPoolState(
         room.players,
         room.poolMode,
         room.betAmount,
         potAmount,
         tournamentBracket,
-        tournamentBracket ? tournamentBracket.sf1 : undefined
+        firstPair
       );
       broadcastRoom(room);
       broadcastLobbyList();
@@ -1436,8 +1832,15 @@ export function setupMultiplayerServer(server: http.Server) {
       return true;
     }
 
-    if (room.players.length < 2) {
-      sendErrorToHost(room, 'Butuh minimal 2 pemain (atau tambah Bot) untuk mulai.');
+    const minPlayersNeeded =
+      room.gameType === 'chess' && room.chessMode === 'tournament' ? Math.max(3, room.maxPlayers) : 2;
+    if (room.players.length < minPlayersNeeded) {
+      sendErrorToHost(
+        room,
+        minPlayersNeeded > 2
+          ? `Turnamen Catur butuh ${minPlayersNeeded} pemain (tambahkan Bot atau tunggu pemain lain).`
+          : 'Butuh minimal 2 pemain (atau tambah Bot) untuk mulai.'
+      );
       return false;
     }
 
@@ -1464,9 +1867,22 @@ export function setupMultiplayerServer(server: http.Server) {
     const tablePot = isTableBetGame ? room.betAmount * room.players.length : 0;
 
     room.status = 'playing';
+    startRoomPlayTimers(room);
     if (room.gameType === 'chess') {
       room.chess = new Chess();
-      room.chessState = createInitialChess(room.chess, room.players);
+      const seats = room.players.map((p) => p.seatIndex).sort((a, b) => a - b);
+      const tournamentBracket: PoolTournamentBracket | undefined =
+        room.chessMode === 'tournament' ? createTournamentBracket(seats) : undefined;
+      const firstMatch = tournamentBracket?.matches[tournamentBracket.currentMatchIndex];
+      const firstPair: [number, number] | undefined =
+        firstMatch && firstMatch.seatB !== null ? [firstMatch.seatA, firstMatch.seatB] : undefined;
+      room.chessState = createInitialChess(
+        room.chess,
+        room.players,
+        room.chessMode,
+        tournamentBracket,
+        firstPair
+      );
     } else if (room.gameType === 'ludo') {
       room.ludoState = createInitialLudo(room.players);
     } else if (room.gameType === 'monopoly') {
@@ -1485,6 +1901,15 @@ export function setupMultiplayerServer(server: http.Server) {
       room.cangkulState = createInitialCangkul(room.players, room.maxPlayers);
       room.cangkulState.betAmount = room.betAmount;
       room.cangkulState.potAmount = tablePot;
+    } else if (room.gameType === 'sambungkata') {
+      const slots: 2 | 3 | 4 = room.maxPlayers === 2 ? 2 : room.maxPlayers === 3 ? 3 : 4;
+      room.sambungkataState = createInitialSambungKata(room.players, slots);
+    } else if (room.gameType === 'tebakkata') {
+      const slots: 2 | 3 | 4 = room.maxPlayers === 3 ? 3 : room.maxPlayers === 4 ? 4 : 2;
+      room.tebakkataState = createInitialTebakKata(room.players, slots);
+    } else if (room.gameType === 'tts') {
+      const slots: 2 | 3 | 4 = room.maxPlayers === 3 ? 3 : room.maxPlayers === 4 ? 4 : 2;
+      room.ttsState = createInitialTts(room.players, slots);
     }
     broadcastRoom(room);
     broadcastLobbyList();
@@ -1513,9 +1938,11 @@ export function setupMultiplayerServer(server: http.Server) {
   }
 
   function removeClientFromRoom(conn: ClientConn) {
+    flushClientPlayTime(conn, true);
     if (!conn.roomId) return;
     const room = rooms.get(conn.roomId);
     conn.roomId = null;
+    conn.playSessionStartMs = undefined;
     if (!room) return;
 
     room.players = room.players.filter((p) => p.id !== conn.user.id);
@@ -1556,6 +1983,7 @@ export function setupMultiplayerServer(server: http.Server) {
 
     send(ws, { type: 'room:list', rooms: getRoomSummaries() });
     send(ws, { type: 'lobby:chat_history', messages: lobbyChatMessages.slice(-50) });
+    broadcastMusicState();
     notifyOwnersSync('player_connected');
 
     ws.on('message', (raw) => {
@@ -1578,6 +2006,9 @@ export function setupMultiplayerServer(server: http.Server) {
               'gaple',
               'qiuqiu',
               'cangkul',
+              'sambungkata',
+              'tebakkata',
+              'tts',
             ].includes(msg.gameType)
               ? msg.gameType
               : 'pool';
@@ -1587,6 +2018,7 @@ export function setupMultiplayerServer(server: http.Server) {
                 : msg.poolMode === 'tournament'
                   ? 'tournament'
                   : '8ball';
+            const chessMode: ChessMode = msg.chessMode === 'tournament' ? 'tournament' : '1v1';
             const rawBet = Number(msg.betAmount || 0);
             const supportsBet =
               gameType === 'pool' ||
@@ -1609,26 +2041,41 @@ export function setupMultiplayerServer(server: http.Server) {
               }
             }
 
-            // Catur & Monopoly: 2 pemain; Pool Turnamen: 4 pemain; Gaple: 2 atau 4; QiuQiu: 2–6; Cangkul: hingga 8 pemain.
             const requestedSlots = Number(msg.maxPlayers);
+            const customTournamentSlots = Math.max(
+              3,
+              Math.min(16, Number.isFinite(requestedSlots) ? Math.round(requestedSlots) : 4)
+            );
             const maxPlayers =
-              gameType === 'chess' || gameType === 'monopoly'
+              gameType === 'monopoly'
                 ? 2
-                : gameType === 'pool'
-                  ? poolMode === 'tournament'
-                    ? 4
+                : gameType === 'chess'
+                  ? chessMode === 'tournament'
+                    ? customTournamentSlots
                     : 2
-                  : gameType === 'gaple'
-                    ? requestedSlots === 2
-                      ? 2
-                      : 4
-                    : gameType === 'qiuqiu'
-                      ? requestedSlots === 2 || requestedSlots === 6
+                  : gameType === 'pool'
+                    ? poolMode === 'tournament'
+                      ? customTournamentSlots
+                      : 2
+                    : gameType === 'ludo' || gameType === 'snakes' || gameType === 'sambungkata'
+                      ? [2, 3, 4].includes(requestedSlots)
                         ? requestedSlots
                         : 4
-                      : gameType === 'cangkul'
-                        ? Math.max(2, Math.min(8, Number.isFinite(requestedSlots) ? requestedSlots : 8))
-                        : 4;
+                      : gameType === 'tebakkata' || gameType === 'tts'
+                        ? [2, 3, 4].includes(requestedSlots)
+                          ? requestedSlots
+                          : 2
+                        : gameType === 'gaple'
+                          ? requestedSlots === 2
+                            ? 2
+                            : 4
+                          : gameType === 'qiuqiu'
+                            ? requestedSlots === 2 || requestedSlots === 6
+                              ? requestedSlots
+                              : 4
+                            : gameType === 'cangkul'
+                              ? Math.max(2, Math.min(8, Number.isFinite(requestedSlots) ? requestedSlots : 8))
+                              : 4;
 
             const roomId = crypto.randomBytes(3).toString('hex').toUpperCase();
             const modeTag =
@@ -1636,11 +2083,19 @@ export function setupMultiplayerServer(server: http.Server) {
                 ? poolMode === '9ball'
                   ? '9 BALL'
                   : poolMode === 'tournament'
-                    ? 'TURNAMEN'
+                    ? `TURNAMEN ${maxPlayers}P`
                     : '8 BALL'
-                : gameType === 'qiuqiu'
-                  ? 'QIU QIU'
-                  : gameType.toUpperCase();
+                : gameType === 'chess'
+                  ? chessMode === 'tournament'
+                    ? `TURNAMEN CATUR ${maxPlayers}P`
+                    : 'CATUR'
+                  : gameType === 'qiuqiu'
+                    ? 'QIU QIU'
+                    : gameType === 'sambungkata'
+                      ? 'SAMBUNG KATA'
+                      : gameType === 'tebakkata'
+                        ? 'TEBAK KATA'
+                        : gameType.toUpperCase();
             const cleanName =
               typeof msg.name === 'string' && msg.name.trim().length > 0
                 ? msg.name.trim().slice(0, 32)
@@ -1651,6 +2106,7 @@ export function setupMultiplayerServer(server: http.Server) {
               name: cleanName,
               gameType,
               poolMode,
+              chessMode,
               betAmount,
               hostId: user.id,
               maxPlayers,
@@ -1673,11 +2129,18 @@ export function setupMultiplayerServer(server: http.Server) {
 
             if (msg.withBot) {
               const botsToAdd =
-                gameType === 'pool' && poolMode === 'tournament'
-                  ? 3
-                  : gameType === 'gaple' || gameType === 'qiuqiu' || gameType === 'cangkul'
-                    ? Math.max(1, maxPlayers - 1)
-                    : 1;
+                (gameType === 'pool' && poolMode === 'tournament') ||
+                (gameType === 'chess' && chessMode === 'tournament') ||
+                gameType === 'ludo' ||
+                gameType === 'snakes' ||
+                gameType === 'gaple' ||
+                gameType === 'qiuqiu' ||
+                gameType === 'cangkul' ||
+                gameType === 'sambungkata' ||
+                gameType === 'tebakkata' ||
+                gameType === 'tts'
+                  ? Math.max(1, maxPlayers - 1)
+                  : 1;
               for (let b = 1; b <= botsToAdd; b++) {
                 room.players.push({
                   id: `bot_${crypto.randomBytes(3).toString('hex')}`,
@@ -1767,13 +2230,63 @@ export function setupMultiplayerServer(server: http.Server) {
             if (!room || room.gameType !== 'pool' || room.hostId !== user.id || room.status === 'playing') break;
             if (msg.poolMode === '8ball' || msg.poolMode === '9ball' || msg.poolMode === 'tournament') {
               room.poolMode = msg.poolMode;
-              room.maxPlayers = msg.poolMode === 'tournament' ? 4 : 2;
-              if (room.maxPlayers === 2 && room.players.length > 2) {
+            }
+            const reqMax = Number(msg.maxPlayers);
+            if (room.poolMode === 'tournament') {
+              const targetMax = Number.isFinite(reqMax)
+                ? Math.max(3, Math.min(16, Math.round(reqMax)))
+                : room.maxPlayers >= 3
+                  ? room.maxPlayers
+                  : 4;
+              if (targetMax < room.players.length) {
+                while (room.players.length > targetMax) {
+                  const botIdx = [...room.players].reverse().findIndex((p) => p.isBot);
+                  if (botIdx === -1) break;
+                  room.players.splice(room.players.length - 1 - botIdx, 1);
+                }
+              }
+              room.maxPlayers = Math.max(room.players.length, targetMax);
+            } else {
+              room.maxPlayers = 2;
+              if (room.players.length > 2) {
                 room.players = room.players.filter((p) => !p.isBot || p.seatIndex < 2).slice(0, 2);
               }
             }
             if (typeof msg.betAmount === 'number' && (POOL_BET_OPTIONS as readonly number[]).includes(msg.betAmount)) {
               room.betAmount = msg.betAmount;
+            }
+            broadcastRoom(room);
+            broadcastLobbyList();
+            break;
+          }
+
+          case 'room:config_chess': {
+            if (!conn.roomId) break;
+            const room = rooms.get(conn.roomId);
+            if (!room || room.gameType !== 'chess' || room.hostId !== user.id || room.status === 'playing') break;
+            if (msg.chessMode === '1v1' || msg.chessMode === 'tournament') {
+              room.chessMode = msg.chessMode;
+            }
+            const reqMax = Number(msg.maxPlayers);
+            if (room.chessMode === 'tournament') {
+              const targetMax = Number.isFinite(reqMax)
+                ? Math.max(3, Math.min(16, Math.round(reqMax)))
+                : room.maxPlayers >= 3
+                  ? room.maxPlayers
+                  : 4;
+              if (targetMax < room.players.length) {
+                while (room.players.length > targetMax) {
+                  const botIdx = [...room.players].reverse().findIndex((p) => p.isBot);
+                  if (botIdx === -1) break;
+                  room.players.splice(room.players.length - 1 - botIdx, 1);
+                }
+              }
+              room.maxPlayers = Math.max(room.players.length, targetMax);
+            } else {
+              room.maxPlayers = 2;
+              if (room.players.length > 2) {
+                room.players = room.players.filter((p) => !p.isBot || p.seatIndex < 2).slice(0, 2);
+              }
             }
             broadcastRoom(room);
             broadcastLobbyList();
@@ -1787,12 +2300,25 @@ export function setupMultiplayerServer(server: http.Server) {
             if (typeof msg.maxPlayers === 'number') {
               const reqSlots = Number(msg.maxPlayers);
               let nextMax = room.maxPlayers;
-              if (room.gameType === 'gaple') {
+              if (
+                room.gameType === 'ludo' ||
+                room.gameType === 'snakes' ||
+                room.gameType === 'sambungkata' ||
+                room.gameType === 'tebakkata' ||
+                room.gameType === 'tts'
+              ) {
+                nextMax = [2, 3, 4].includes(reqSlots) ? reqSlots : 4;
+              } else if (room.gameType === 'gaple') {
                 nextMax = reqSlots === 2 ? 2 : 4;
               } else if (room.gameType === 'qiuqiu') {
                 nextMax = reqSlots === 2 || reqSlots === 4 || reqSlots === 6 ? reqSlots : 4;
               } else if (room.gameType === 'cangkul') {
                 nextMax = Math.max(2, Math.min(8, Number.isFinite(reqSlots) ? reqSlots : 8));
+              } else if (
+                (room.gameType === 'pool' && room.poolMode === 'tournament') ||
+                (room.gameType === 'chess' && room.chessMode === 'tournament')
+              ) {
+                nextMax = Math.max(3, Math.min(16, Number.isFinite(reqSlots) ? Math.round(reqSlots) : 4));
               }
               if (nextMax < room.players.length) {
                 while (room.players.length > nextMax) {
@@ -1868,6 +2394,28 @@ export function setupMultiplayerServer(server: http.Server) {
             break;
           }
 
+          case 'room:resync': {
+            if (!conn.roomId) break;
+            const room = rooms.get(conn.roomId);
+            if (!room) break;
+            if (room.status === 'playing') {
+              flushClientPlayTime(conn, true);
+              if (!conn.playSessionStartMs) {
+                conn.playSessionStartMs = Date.now();
+              }
+              if (!room.botTimer && !room.tournamentTimer) {
+                scheduleBotTurn(room, 350);
+              }
+            }
+            const fresh = getPublicUserById(user.id);
+            if (fresh) {
+              conn.user = fresh;
+              send(ws, { type: 'points:sync', user: fresh });
+            }
+            send(ws, { type: 'room:state', room: toSnapshot(room, user.id) });
+            break;
+          }
+
           case 'game:action': {
             if (!conn.roomId) break;
             const room = rooms.get(conn.roomId);
@@ -1914,13 +2462,16 @@ export function setupMultiplayerServer(server: http.Server) {
                       {
                         from: resMove.from,
                         to: resMove.to,
-                      }
+                      },
+                      room.chessState.mode || '1v1',
+                      room.chessState.tournament
                     );
                     if (room.chessState.isCheckmate || room.chessState.isDraw) {
-                      room.status = 'finished';
+                      handleChessMatchFinished(room);
+                    } else {
+                      broadcastRoom(room);
+                      scheduleBotTurn(room);
                     }
-                    broadcastRoom(room);
-                    scheduleBotTurn(room);
                   }
                 } catch {
                   // Illegal chess move ignored safely
@@ -1952,6 +2503,35 @@ export function setupMultiplayerServer(server: http.Server) {
               if (applyCangkulAction(room.cangkulState, player.seatIndex, action)) {
                 if (room.cangkulState.winnerSeat !== null) {
                   handleTableMatchFinished(room, room.cangkulState.winnerSeat);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              }
+            } else if (room.gameType === 'sambungkata' && room.sambungkataState) {
+              if (applySambungKataAction(room.sambungkataState, player.seatIndex, action)) {
+                if (room.sambungkataState.winnerSeat !== null) {
+                  room.status = 'finished';
+                  flushRoomPlayTime(room, true);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              } else if (room.sambungkataState.statusMessage) {
+                send(ws, { type: 'room:state', room: toSnapshot(room, user.id) });
+              }
+            } else if (room.gameType === 'tebakkata' && room.tebakkataState) {
+              if (applyTebakKataAction(room.tebakkataState, player.seatIndex, action)) {
+                if (room.tebakkataState.winnerSeat !== null) {
+                  room.status = 'finished';
+                  flushRoomPlayTime(room, true);
+                }
+                broadcastRoom(room);
+                scheduleBotTurn(room);
+              }
+            } else if (room.gameType === 'tts' && room.ttsState) {
+              if (applyTtsAction(room.ttsState, player.seatIndex, action)) {
+                if (room.ttsState.winnerSeat !== null) {
+                  room.status = 'finished';
+                  flushRoomPlayTime(room, true);
                 }
                 broadcastRoom(room);
                 scheduleBotTurn(room);
@@ -2071,6 +2651,68 @@ export function setupMultiplayerServer(server: http.Server) {
             }
             break;
           }
+
+          case 'music:request': {
+            const trackId = typeof msg.trackId === 'string' ? msg.trackId.trim() : '';
+            const track = musicTracks.find((t) => t.id === trackId);
+            if (!track) {
+              send(ws, { type: 'error', message: 'Lagu tidak ditemukan di daftar upload.' });
+              break;
+            }
+            const userPending = musicRequestQueue.filter((r) => r.requestedById === user.id).length;
+            if (userPending >= 3) {
+              send(ws, { type: 'error', message: 'Maksimal 3 antrean request lagu aktif per pemain.' });
+              break;
+            }
+            const lastReq = musicRequestQueue[musicRequestQueue.length - 1];
+            if (lastReq && lastReq.trackId === track.id) {
+              send(ws, { type: 'error', message: 'Lagu tersebut sudah berada di antrean terakhir.' });
+              break;
+            }
+            musicRequestQueue.push({
+              id: crypto.randomUUID(),
+              trackId: track.id,
+              trackTitle: track.title,
+              requestedById: user.id,
+              requestedByName: user.display_name,
+              createdAt: new Date().toISOString(),
+            });
+            broadcastMusicState();
+            break;
+          }
+
+          case 'music:vote_skip': {
+            if (!currentTrackId || musicTracks.length === 0) break;
+            if (musicSkipVotes.has(user.id)) {
+              musicSkipVotes.delete(user.id);
+            } else {
+              musicSkipVotes.add(user.id);
+            }
+            if (musicSkipVotes.size >= getSkipThreshold(clients.size)) {
+              advanceMusicTrack();
+            } else {
+              broadcastMusicState();
+            }
+            break;
+          }
+
+          case 'music:owner_select': {
+            if (user.role !== 'owner') {
+              send(ws, { type: 'error', message: 'Hanya Owner yang dapat mengganti lagu langsung.' });
+              break;
+            }
+            const trackId = typeof msg.trackId === 'string' ? msg.trackId.trim() : undefined;
+            advanceMusicTrack(trackId);
+            break;
+          }
+
+          case 'music:track_ended': {
+            const trackId = typeof msg.trackId === 'string' ? msg.trackId.trim() : '';
+            if (trackId && trackId === currentTrackId && Date.now() - musicStartedAtMs > 1500) {
+              advanceMusicTrack();
+            }
+            break;
+          }
         }
       } catch (err) {
         console.error('WS message error:', err);
@@ -2080,6 +2722,12 @@ export function setupMultiplayerServer(server: http.Server) {
     ws.on('close', () => {
       removeClientFromRoom(conn);
       clients.delete(clientId);
+      musicSkipVotes.delete(clientId);
+      if (musicTracks.length > 0 && currentTrackId && musicSkipVotes.size >= getSkipThreshold(clients.size)) {
+        advanceMusicTrack();
+      } else {
+        broadcastMusicState();
+      }
       notifyOwnersSync('player_disconnected');
     });
   });
@@ -2087,6 +2735,23 @@ export function setupMultiplayerServer(server: http.Server) {
   return {
     broadcastThemeUpdated: (settings: Record<string, string>) => {
       broadcastAll({ type: 'theme:updated', settings });
+    },
+    broadcastMusicUpdated: (tracks: MusicTrackItem[]) => {
+      musicTracks = tracks;
+      for (let i = musicRequestQueue.length - 1; i >= 0; i--) {
+        if (!tracks.some((t) => t.id === musicRequestQueue[i].trackId)) {
+          musicRequestQueue.splice(i, 1);
+        }
+      }
+      if (tracks.length === 0) {
+        currentTrackId = null;
+        musicSkipVotes.clear();
+      } else if (!currentTrackId || !tracks.some((t) => t.id === currentTrackId)) {
+        currentTrackId = pickRandomTrackId(tracks, null);
+        musicStartedAtMs = Date.now();
+        musicSkipVotes.clear();
+      }
+      broadcastMusicState();
     },
     syncUserProfile: (updated: PublicUser) => {
       const conn = clients.get(updated.id);
